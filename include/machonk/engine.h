@@ -111,6 +111,7 @@ struct EngineConfig {
     std::string verify_layers_dir;
     // Shortcut MoE Async SSD Offload settings (enabled when offload_experts_path is non-empty)
     std::string offload_experts_path;
+    std::string offload_warm_path; // Optional MWRM frequency-ordered warm-start table
     double offload_cache_gb = 16.0;
     std::string offload_mode = "shortcut"; // "shortcut", "split", or "naive"
     int offload_io_threads = 8;

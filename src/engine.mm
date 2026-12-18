@@ -238,12 +238,13 @@ struct OffloadExpertManager {
     static constexpr uint32_t kMaxPools = 16u;
     uint32_t num_pools = 1; // Split cache into <= 4-8 GiB MTLBuffers to avoid M5 Metal residency cliffs!
 
-    // Intrusive O(1) Global SLRU per pool (75% protected, 25% probationary)
+    // Intrusive O(1) Frequency-Guarded Global SLRU per pool (75% protected, 25% probationary)
     struct SlotMeta {
         int32_t key = -1;
         int32_t prev = -1;
         int32_t next = -1;
         uint8_t seg = 0;
+        uint16_t hits = 0;
         uint64_t pin_gen = 0;
     };
     struct DList {
@@ -262,6 +263,7 @@ struct OffloadExpertManager {
         std::vector<SlotMeta> slots;
         DList free_list{}, prob_list{}, prot_list{};
         uint64_t cur_pin_gen = 1;
+        uint32_t touch_count = 0;
         uint32_t stream_cursor = 0;
     };
     CachePool pools[kMaxPools];
@@ -367,13 +369,25 @@ struct OffloadExpertManager {
         dl.count++;
     }
 
-    static int32_t pop_unpinned_tail(CachePool& P, DList& dl) {
+    static int32_t pop_unpinned_tail(CachePool& P, DList& dl, uint32_t freq_scan = 6u) {
         int32_t s = dl.tail;
-        while (s >= 0 && P.slots[(size_t)s].pin_gen == P.cur_pin_gen) {
-            s = P.slots[(size_t)s].prev;
+        int32_t best = -1;
+        uint16_t best_hits = 65535u;
+        uint32_t seen = 0;
+        while (s >= 0 && seen < freq_scan) {
+            const SlotMeta& m = P.slots[(size_t)s];
+            if (m.pin_gen != P.cur_pin_gen) {
+                if (best < 0 || m.hits < best_hits) {
+                    best = s;
+                    best_hits = m.hits;
+                    if (best_hits <= 1u) break;
+                }
+                seen++;
+            }
+            s = m.prev;
         }
-        if (s >= 0) list_remove(P, dl, s);
-        return s;
+        if (best >= 0) list_remove(P, dl, best);
+        return best;
     }
 
     void evict_slot_mapping(CachePool& P, int32_t s) {
@@ -408,6 +422,7 @@ struct OffloadExpertManager {
         }
         SlotMeta& m = P.slots[(size_t)s];
         m.key = key;
+        m.hits = 1u;
         m.pin_gen = P.cur_pin_gen;
         if (P.prob_cap > 0) {
             m.seg = 1;
@@ -423,6 +438,10 @@ struct OffloadExpertManager {
     void touch_hit(CachePool& P, int32_t s) {
         SlotMeta& m = P.slots[(size_t)s];
         m.pin_gen = P.cur_pin_gen;
+        if (m.hits < 65535u) m.hits++;
+        if ((++P.touch_count & 8191u) == 0u) {
+            for (auto& sm : P.slots) sm.hits >>= 1u;
+        }
         if (m.seg == 2) {
             list_remove(P, P.prot_list, s);
             list_push_front(P, P.prot_list, s);
@@ -497,6 +516,35 @@ struct OffloadExpertManager {
             total_want_slots = std::min<uint64_t>(total_experts, std::max<uint64_t>(num_experts * num_pools, total_want_slots));
         }
 
+        // Layer-proportional pool sizing: every MoE layer receives identical cache share,
+        // eliminating starved 4-layer pools and wasted over-provisioned 2-layer pools!
+        uint32_t layers_in_pool[kMaxPools] = {};
+        for (uint32_t l = 0; l < num_layers; ++l) layers_in_pool[l % num_pools]++;
+        uint32_t pool_logical[kMaxPools] = {};
+        if (cfg.offload_cache_gb > 0.0) {
+            uint64_t assigned = 0;
+            uint32_t max_safe = (uint32_t)((21ULL * 1024 * 1024 * 1024) / slot_stride);
+            for (uint32_t p = 0; p < num_pools; ++p) {
+                uint64_t cap = std::min<uint64_t>((uint64_t)layers_in_pool[p] * num_experts, max_safe);
+                uint64_t want = (total_want_slots * layers_in_pool[p] + num_layers / 2) / num_layers;
+                pool_logical[p] = (uint32_t)std::min<uint64_t>(cap, std::max<uint64_t>(num_experts, want));
+                assigned += pool_logical[p];
+            }
+            // Redistribute any slack (or trim rounding excess) proportionally
+            while (assigned < total_want_slots) {
+                bool added = false;
+                for (uint32_t p = 0; p < num_pools && assigned < total_want_slots; ++p) {
+                    uint32_t cap = (uint32_t)std::min<uint64_t>((uint64_t)layers_in_pool[p] * num_experts, max_safe);
+                    if (pool_logical[p] < cap) {
+                        pool_logical[p]++;
+                        assigned++;
+                        added = true;
+                    }
+                }
+                if (!added) break;
+            }
+        }
+
         uint64_t total_logical = 0;
         uint64_t total_cache_bytes = 0;
         for (uint32_t p = 0; p < num_pools; ++p) {
@@ -505,9 +553,7 @@ struct OffloadExpertManager {
                 P.logical_slots = 0;
                 P.backing_slots = std::min<uint32_t>(num_experts, std::max<uint32_t>(64u, (max_t > 8) ? num_experts : 64u));
             } else {
-                uint32_t per_p = (uint32_t)((total_want_slots + (num_pools - 1 - p)) / num_pools);
-                uint32_t max_safe = (uint32_t)((21ULL * 1024 * 1024 * 1024) / slot_stride);
-                P.logical_slots = std::min(per_p, max_safe);
+                P.logical_slots = pool_logical[p];
                 P.backing_slots = std::max(P.logical_slots, num_experts);
             }
             uint64_t cbytes = ((uint64_t)P.backing_slots * slot_stride + 16383ULL) & ~16383ULL;
@@ -614,7 +660,107 @@ struct OffloadExpertManager {
         stats.cache_slots = total_logical;
         stats.cache_bytes = total_cache_bytes;
         enabled = true;
+
+        // Optional MWRM calibration frequency warm-start: pre-populate top-K hottest experts per layer!
+        if (!cfg.offload_warm_path.empty() && total_logical > 0) {
+            warm_load_from_table(cfg.offload_warm_path);
+        }
         return true;
+    }
+
+    void warm_load_from_table(const std::string& path) {
+        int wfd = open(path.c_str(), O_RDONLY);
+        if (wfd < 0) {
+            fprintf(stderr, "[offload] warning: could not open warm table %s\n", path.c_str());
+            return;
+        }
+        struct WarmHdr {
+            char magic[4];
+            uint32_t nl;
+            uint32_t ne;
+        } wh{};
+        if (!pread_exact_fd(wfd, &wh, sizeof(wh), 0) ||
+            std::memcmp(wh.magic, "MWRM", 4) != 0 ||
+            wh.nl != num_layers || wh.ne != num_experts) {
+            fprintf(stderr, "[offload] warning: invalid MWRM warm table %s\n", path.c_str());
+            close(wfd);
+            return;
+        }
+        std::vector<uint16_t> order((size_t)num_layers * num_experts);
+        bool ok = pread_exact_fd(wfd, order.data(), order.size() * sizeof(uint16_t), sizeof(wh));
+        close(wfd);
+        if (!ok) return;
+
+        using namespace std::chrono;
+        auto t0 = steady_clock::now();
+        io_tasks.clear();
+        uint64_t total_bytes = 0;
+
+        // Round-robin by rank r=0..num_experts-1 so every layer fills top-ranked experts equally!
+        for (uint32_t r = 0; r < num_experts; ++r) {
+            for (uint32_t l = 0; l < num_layers; ++l) {
+                CachePool& P = pools[l % num_pools];
+                if (P.free_list.count <= 8u) continue; // Keep small free headroom
+                uint16_t eid = order[(size_t)l * num_experts + r];
+                if (eid >= num_experts) continue;
+                int32_t key = (int32_t)(l * num_experts + eid);
+                if (key_to_slot[(size_t)key] >= 0) continue;
+
+                int32_t s = P.free_list.head;
+                list_remove(P, P.free_list, s);
+                SlotMeta& m = P.slots[(size_t)s];
+                m.key = key;
+                m.pin_gen = 0;
+                // Place top-ranked experts into protected segment with prior hit weight
+                if (P.prot_list.count < P.prot_cap) {
+                    m.seg = 2;
+                    m.hits = (r < 128u) ? 8u : 4u;
+                    list_push_front(P, P.prot_list, s);
+                } else {
+                    m.seg = 1;
+                    m.hits = 2u;
+                    list_push_front(P, P.prob_list, s);
+                }
+                key_to_slot[(size_t)key] = s;
+
+                const MexpEntry& me = entries[(size_t)key];
+                uint64_t slot_off = (uint64_t)s * slot_stride;
+                io_tasks.push_back({P.cache_cpu + slot_off, me.file_offset, me.read_bytes});
+                total_bytes += me.read_bytes;
+
+                MchkExpertEntry& de = dyn_tables_cpu[l][(size_t)eid];
+                de.w1_dtype = me.w1_dtype;
+                de.w2_dtype = me.w2_dtype;
+                de.w1_data_offset = slot_off + me.w1_data_rel;
+                de.w1_scale_offset = slot_off + me.w1_scale_rel;
+                de.w2_data_offset = slot_off + me.w2_data_rel;
+                de.w2_scale_offset = slot_off + me.w2_scale_rel;
+            }
+        }
+        if (!io_tasks.empty()) {
+            const uint32_t total = (uint32_t)io_tasks.size();
+            io_next.store(0, std::memory_order_relaxed);
+            io_done.store(0, std::memory_order_relaxed);
+            io_epoch.fetch_add(1, std::memory_order_release);
+            io_epoch.notify_all();
+            while (true) {
+                uint32_t idx = io_next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= total) break;
+                const IoTask& task = io_tasks[idx];
+                pread_exact_fd(fd, task.dst, task.bytes, task.file_off);
+                if (io_done.fetch_add(1, std::memory_order_release) + 1 == total) {
+                    io_done.notify_one();
+                }
+            }
+            while (true) {
+                uint32_t d = io_done.load(std::memory_order_acquire);
+                if (d >= total) break;
+                io_done.wait(d, std::memory_order_acquire);
+            }
+            double ms = duration<double, std::milli>(steady_clock::now() - t0).count();
+            fprintf(stderr, "[offload] warm-loaded %u experts (%.2f GB) in %.1f ms (%.2f GB/s)\n",
+                    total, total_bytes / 1e9, ms, (total_bytes / 1e9) / (ms / 1e3));
+        }
     }
 
     template <typename OnHitsReady = void (*)()>
@@ -745,14 +891,29 @@ struct OffloadExpertManager {
                 de.w2_data_offset = slot_off + me.w2_data_rel;
                 de.w2_scale_offset = slot_off + me.w2_scale_rel;
             }
-            io_next.store(0, std::memory_order_relaxed);
-            io_done.store(0, std::memory_order_relaxed);
-            io_epoch.fetch_add(1, std::memory_order_release);
-            io_epoch.notify_all();
-            while (true) {
-                uint32_t d = io_done.load(std::memory_order_acquire);
-                if (d >= n_miss) break;
-                io_done.wait(d, std::memory_order_acquire);
+            if (n_miss == 1u) {
+                // Direct single-miss pread: zero thread-pool wakeup/futex latency!
+                const IoTask& task = io_tasks[0];
+                pread_exact_fd(fd, task.dst, task.bytes, task.file_off);
+            } else {
+                io_next.store(0, std::memory_order_relaxed);
+                io_done.store(0, std::memory_order_relaxed);
+                io_epoch.fetch_add(1, std::memory_order_release);
+                io_epoch.notify_all();
+                while (true) {
+                    uint32_t idx = io_next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= n_miss) break;
+                    const IoTask& task = io_tasks[idx];
+                    pread_exact_fd(fd, task.dst, task.bytes, task.file_off);
+                    if (io_done.fetch_add(1, std::memory_order_release) + 1 == n_miss) {
+                        io_done.notify_one();
+                    }
+                }
+                while (true) {
+                    uint32_t d = io_done.load(std::memory_order_acquire);
+                    if (d >= n_miss) break;
+                    io_done.wait(d, std::memory_order_acquire);
+                }
             }
             double io_ms = duration<double, std::milli>(steady_clock::now() - t0).count();
             stats.ssd_bytes_read += bytes_this_blk;

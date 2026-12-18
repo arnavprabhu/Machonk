@@ -123,6 +123,7 @@ struct Args {
     bool help = false;
     bool verbose = false;
     std::string offload_experts;
+    std::string offload_warm;
     double offload_cache_gb = 16.0;
     std::string offload_mode = "shortcut";
     int offload_io_threads = 8;
@@ -177,6 +178,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
         else if (k == "--offload-experts") a.offload_experts = need("--offload-experts");
+        else if (k == "--offload-warm") a.offload_warm = need("--offload-warm");
         else if (k == "--offload-cache-gb") a.offload_cache_gb = std::atof(need("--offload-cache-gb"));
         else if (k == "--offload-mode") a.offload_mode = need("--offload-mode");
         else if (k == "--offload-io-threads") a.offload_io_threads = std::atoi(need("--offload-io-threads"));
@@ -326,6 +328,7 @@ bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
     ec.metallib_path = args.metallib_path.empty() ? default_metallib_path() : args.metallib_path;
     ec.verify_layers_dir = args.verify_dir;
     ec.offload_experts_path = args.offload_experts;
+    ec.offload_warm_path = args.offload_warm;
     ec.offload_cache_gb = args.offload_cache_gb;
     ec.offload_mode = args.offload_mode;
     ec.offload_io_threads = args.offload_io_threads;
