@@ -294,3 +294,31 @@
 
 </details>
 
+| 2026-12-18 18:32 UTC | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 3.159365e-02 | 89.595% | 92.19% | 44.950 | n/a | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 18:32 UTC
+- Prefill lengths requested: 512,4096,32768,131072; decode steps: 64; decode context: 4096; MTP K: 4
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.159365e-02, max=2.046004e-01, top-1% (k=2621) agreement=0.895955, top-1 exact match=0.921875
+- Peak wired GPU memory: 0 bytes (0.00 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+
+
+## Session 2 Final Verified Pareto Frontier (Commit `0337d1c` — Native MXFP4 + 4×256K=1M FP16 KV + Continuous Batching)
+
+| Profile | Prefill 4K tok/s | Decode C=1 tok/s | Decode C=4 agg tok/s (med) | C=4 @ 4×256K=1M tok/s | C=1 @ 1×1M tok/s | Expert Hit (C=4) | KL(FP64) mean / max | Top-1% | Top-1 Exact | 8K 4-Agent NIAH | Peak GPU GiB |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| **Baseline (In-RAM MXFP3/4, 128K)** | 1764.2 | 44.20 | n/a (now 124.69 / 125.00) | n/a | n/a | 100.0% | `3.159e-02` / `2.046e-01` | 89.60% | 92.19% (59/64) | n/a | 45.80 |
+| **High-Speed Native MXFP4 (`d0` + 1M FP16 KV, 36–40 GB warm)** | **1808.1** | **39.45** (med **40.25**) | **109.51** (**112.63**) | **103.28** (25.82/ag) | **26.43** | **99.5%** | `3.980e-03` / `4.929e-02` (`3.691e-03` w/ NAX FP16 MoE) | 95.93% | 95.31% (61/64) | **4/4 PASS** | 51.8–55.6 |
+| **High-Fidelity Sweet Spot (`d3_i8lm` + 1M FP16 KV, 36 GB warm)** | ~1250 | 28.14 (med 28.93) | **87.33** (**88.76**) | — | — | **99.1%** | **`8.798e-04`** / **`6.905e-03`** | **97.88%** | **98.44% (63/64)** | — | 54.72 |
+| **Ultra-Fidelity Native MXFP4 (`d3` 100% FP16 Dense + 1M FP16 KV, 34 GB warm)** | 1225.8 | 25.86 (med 26.75) | **82.11** (**83.33**) | **79.94** (19.99/ag) | **18.40** | **98.9%** | **`8.006e-04`** / **`6.634e-03`** | **97.98%** | **98.44% (63/64)** | **4/4 PASS** | 53.56 |
+
+- `C=4 vs C=1` exact greedy equivalence: **64/64 (100.00%) [PASS]** across all profiles.
+- Shared-prefix 4-agent TTFT speedup (2048 shared + unique task): **17.1×–27.5×** (`32/36` physical KV pages shared zero-copy, `73.9%` prefix token hit = 100% of shared prefix).
+- MTP K=3 real-prompt offload (`d0`, 36 GB warm, 1M FP16 KV): **46.77 tok/s** warm median (`max 52.99`, cold `39.00 tok/s`).
+- System state: AC Power, **0 swapouts** across the full qualification suite.
