@@ -551,3 +551,155 @@ kernel void gdp_gated_rms_norm(constant RmsNormParams& p [[buffer(0)]],
             half(z * inv * weight[d]);
     }
 }
+
+// ============================================================================
+// Continuous Batching Multi-Slot GDP Kernels (C = 1..4 concurrent agents)
+// ============================================================================
+
+// Batched 1-token-per-slot causal conv1d + SiLU across B active slots.
+// Each slot s owns 2 conv slots (s*2 active, s*2+1 backup) -> state_slot = slot_ids[b] * 2.
+// Grid: (ceil(conv_dim/256), B, 1), threads = 256
+kernel void gdp_causal_conv1d_silu_batch(constant GdpConvParams& p [[buffer(0)]],
+                                         device const half* x [[buffer(1)]],
+                                         device const half* conv_weight [[buffer(2)]],
+                                         device half* conv_state [[buffer(3)]],
+                                         device half* y [[buffer(4)]],
+                                         device const uint32_t* slot_ids [[buffer(5)]],
+                                         uint2 tgid [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    uint conv_dim = p.conv_dim;
+    uint d = tgid.x * 256u + tid;
+    uint b = tgid.y;
+    if (d >= conv_dim || b >= p.T) return;
+    uint x_stride = (p.pad0 != 0u) ? p.pad0 : conv_dim;
+    uint64_t wbase = uint64_t(d) * 4ull;
+    float w0 = float(conv_weight[wbase + 0ull]);
+    float w1 = float(conv_weight[wbase + 1ull]);
+    float w2 = float(conv_weight[wbase + 2ull]);
+    float w3 = float(conv_weight[wbase + 3ull]);
+
+    uint state_slot = slot_ids[b] * 2u;
+    uint64_t sptr = uint64_t(state_slot) * uint64_t(conv_dim) * 3ull + uint64_t(d) * 3ull;
+    float c0 = float(conv_state[sptr + 0ull]);
+    float c1 = float(conv_state[sptr + 1ull]);
+    float c2 = float(conv_state[sptr + 2ull]);
+    float xv = float(x[uint64_t(b) * uint64_t(x_stride) + uint64_t(d)]);
+    float acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * xv;
+    y[uint64_t(b) * uint64_t(conv_dim) + uint64_t(d)] = half(mchk_silu(acc));
+    conv_state[sptr + 0ull] = half(c1);
+    conv_state[sptr + 1ull] = half(c2);
+    conv_state[sptr + 2ull] = half(xv);
+}
+
+// Zero-barrier batched 1-token-per-slot GDP recurrent update across B active slots.
+// Grid: (num_heads, ceil(v_dim/16), B), threads = 128
+kernel void gdp_recurrent_update_batch(constant GdpRecurrentParams& p [[buffer(0)]],
+                                       device const half* qkv [[buffer(1)]],
+                                       device const float* prep [[buffer(2)]],
+                                       device float* state_all [[buffer(3)]],
+                                       device half* y_out [[buffer(4)]],
+                                       device const uint32_t* slot_ids [[buffer(5)]],
+                                       uint3 tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    uint head = tgid.x;
+    uint b = tgid.z;
+    uint H = p.num_heads;
+    uint QK = p.qk_dim;
+    uint V = p.v_dim;
+    uint R = p.num_householder;
+    if (b >= p.T || head >= H) return;
+
+    uint v = tgid.y * 16u + (tid >> 3u);
+    uint qlane = tid & 7u;
+    uint qbase = qlane * 16u;
+    if (v >= V) return;
+
+    uint slot = slot_ids[b];
+    uint64_t slot_stride = uint64_t(H) * uint64_t(V) * uint64_t(QK);
+    uint64_t state_row = uint64_t(slot) * slot_stride + (uint64_t(head) * uint64_t(V) + uint64_t(v)) * uint64_t(QK);
+    device float* state = state_all + state_row;
+
+    uint64_t row_stride = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) +
+                          uint64_t(H) * uint64_t(R) * uint64_t(V);
+    uint64_t row_base = uint64_t(b) * row_stride;
+    uint64_t prep_stride = uint64_t(2u + 2u * R);
+    uint64_t pb = (uint64_t(b) * uint64_t(H) + uint64_t(head)) * prep_stride;
+    uint64_t q_off_h = uint64_t(head) * uint64_t(QK);
+    uint64_t k_off_h = uint64_t(H) * uint64_t(QK) + uint64_t(head) * uint64_t(R) * uint64_t(QK);
+    uint64_t v_off_h = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) + uint64_t(head) * uint64_t(R) * uint64_t(V);
+
+    float dec = prep[pb + 0u];
+    float iq = prep[pb + 1u];
+
+    if (QK == 128u) {
+        device float4* sp = reinterpret_cast<device float4*>(state + qbase);
+        float4 S0 = sp[0] * dec, S1 = sp[1] * dec, S2 = sp[2] * dec, S3 = sp[3] * dec;
+        for (uint r = 0u; r < R; ++r) {
+            float beta = prep[pb + 2u + r];
+            float ik = prep[pb + 2u + R + r];
+            device const half4* kp = reinterpret_cast<device const half4*>(
+                qkv + row_base + k_off_h + uint64_t(r) * 128ull + qbase);
+            float4 k0 = float4(kp[0]), k1 = float4(kp[1]), k2 = float4(kp[2]), k3 = float4(kp[3]);
+            float part = dot(S0, k0) + dot(S1, k1) + dot(S2, k2) + dot(S3, k3);
+            part += simd_shuffle_xor(part, ushort(4));
+            part += simd_shuffle_xor(part, ushort(2));
+            part += simd_shuffle_xor(part, ushort(1));
+            float vin = float(qkv[row_base + v_off_h + uint64_t(r) * uint64_t(V) + uint64_t(v)]);
+            float dfac = beta * (vin - part * ik) * ik;
+            S0 = fma(k0, float4(dfac), S0);
+            S1 = fma(k1, float4(dfac), S1);
+            S2 = fma(k2, float4(dfac), S2);
+            S3 = fma(k3, float4(dfac), S3);
+        }
+        device const half4* qp = reinterpret_cast<device const half4*>(qkv + row_base + q_off_h + qbase);
+        float ypart = dot(S0, float4(qp[0])) + dot(S1, float4(qp[1]))
+                    + dot(S2, float4(qp[2])) + dot(S3, float4(qp[3]));
+        ypart += simd_shuffle_xor(ypart, ushort(4));
+        ypart += simd_shuffle_xor(ypart, ushort(2));
+        ypart += simd_shuffle_xor(ypart, ushort(1));
+        if (qlane == 0u) {
+            y_out[(uint64_t(b) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] = half(ypart * iq);
+        }
+        sp[0] = S0; sp[1] = S1; sp[2] = S2; sp[3] = S3;
+    } else {
+        float tmp[16];
+        for (uint i = 0u; i < 16u; ++i) tmp[i] = (qbase + i < QK) ? (state[qbase + i] * dec) : 0.0f;
+        float4 S0(tmp[0], tmp[1], tmp[2], tmp[3]), S1(tmp[4], tmp[5], tmp[6], tmp[7]);
+        float4 S2(tmp[8], tmp[9], tmp[10], tmp[11]), S3(tmp[12], tmp[13], tmp[14], tmp[15]);
+        for (uint r = 0u; r < R; ++r) {
+            float beta = prep[pb + 2u + r];
+            float ik = prep[pb + 2u + R + r];
+            uint64_t kb = row_base + k_off_h + uint64_t(r) * uint64_t(QK);
+            float kt[16];
+            for (uint i = 0u; i < 16u; ++i) kt[i] = (qbase + i < QK) ? float(qkv[kb + qbase + i]) : 0.0f;
+            float4 k0(kt[0], kt[1], kt[2], kt[3]), k1(kt[4], kt[5], kt[6], kt[7]);
+            float4 k2(kt[8], kt[9], kt[10], kt[11]), k3(kt[12], kt[13], kt[14], kt[15]);
+            float part = dot(S0, k0) + dot(S1, k1) + dot(S2, k2) + dot(S3, k3);
+            part += simd_shuffle_xor(part, ushort(4));
+            part += simd_shuffle_xor(part, ushort(2));
+            part += simd_shuffle_xor(part, ushort(1));
+            float vin = float(qkv[row_base + v_off_h + uint64_t(r) * uint64_t(V) + uint64_t(v)]);
+            float dfac = beta * (vin - part * ik) * ik;
+            S0 = fma(k0, float4(dfac), S0);
+            S1 = fma(k1, float4(dfac), S1);
+            S2 = fma(k2, float4(dfac), S2);
+            S3 = fma(k3, float4(dfac), S3);
+        }
+        uint64_t qb = row_base + q_off_h;
+        float qt[16];
+        for (uint i = 0u; i < 16u; ++i) qt[i] = (qbase + i < QK) ? float(qkv[qb + qbase + i]) : 0.0f;
+        float ypart = dot(S0, float4(qt[0], qt[1], qt[2], qt[3]))
+                    + dot(S1, float4(qt[4], qt[5], qt[6], qt[7]))
+                    + dot(S2, float4(qt[8], qt[9], qt[10], qt[11]))
+                    + dot(S3, float4(qt[12], qt[13], qt[14], qt[15]));
+        ypart += simd_shuffle_xor(ypart, ushort(4));
+        ypart += simd_shuffle_xor(ypart, ushort(2));
+        ypart += simd_shuffle_xor(ypart, ushort(1));
+        if (qlane == 0u) {
+            y_out[(uint64_t(b) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] = half(ypart * iq);
+        }
+        float out_t[16] = {S0.x, S0.y, S0.z, S0.w, S1.x, S1.y, S1.z, S1.w,
+                           S2.x, S2.y, S2.z, S2.w, S3.x, S3.y, S3.z, S3.w};
+        for (uint i = 0u; i < 16u; ++i) if (qbase + i < QK) state[qbase + i] = out_t[i];
+    }
+}

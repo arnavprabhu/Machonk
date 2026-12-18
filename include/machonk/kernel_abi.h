@@ -93,6 +93,25 @@ struct DsaAttnParams {
     uint32_t pad2;
 };
 
+struct DsaPagedParams {
+    uint32_t T;           // Tokens in call (prefill chunk T, or batch size B)
+    uint32_t slot_id;     // Slot id for single-slot prefill/decode
+    uint32_t seq_offset;  // Starting logical pos for single-slot
+    uint32_t total_len;   // Max total_len across batch (or seq_offset + T)
+    uint32_t num_heads;   // 16 (or 4 for indexer)
+    uint32_t head_dim;    // 256 (or 128 for indexer)
+    uint32_t topk;        // 2048
+    uint32_t pt_stride;   // Max logical pages per slot in page_table
+    uint32_t use_sparse;  // 1 if sparse (single-slot); batch checks per-token pos+1 > topk
+    uint32_t num_splits;  // Split-K splits (16)
+    float    scale;       // 256^-0.5 or w_scale
+    float    norm_eps;    // 1e-6
+    uint32_t q_stride;    // row stride in half elems (4608 or 0)
+    uint32_t is_batch;    // 1 = per-token slot_ids[b] & seq_pos[b], 0 = single slot
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
 struct MoeRouterParams {
     uint32_t T;
     uint32_t num_experts; // 512

@@ -960,6 +960,254 @@ struct Engine::Impl {
     OffloadExpertManager offload;
     uint32_t mtp_moe_layer_idx = 28;
 
+    uint32_t MAX_SLOTS = 1;
+    uint32_t num_phys_pages = 0;
+    uint32_t pt_stride = 0;
+    id<MTLBuffer> b_page_table = nil;  // [MAX_SLOTS, pt_stride] int32_t
+    id<MTLBuffer> b_batch_slots = nil; // [8] uint32_t
+    id<MTLBuffer> b_batch_pos = nil;   // [8] uint32_t
+
+    // Shared Content-Addressed Paged 1M-Token KV Pool (LRU eviction + zero-copy sharing!)
+    struct PagedKvPool {
+        uint32_t num_pages = 0;
+        std::vector<uint32_t> refcount;
+        std::vector<uint64_t> page_hash;
+        std::vector<int32_t> lru_prev;
+        std::vector<int32_t> lru_next;
+        std::vector<uint8_t> in_lru;
+        int32_t lru_head = -1;
+        int32_t lru_tail = -1;
+        std::vector<uint32_t> free_pages;
+        std::unordered_map<uint64_t, uint32_t> hash_to_page;
+
+        void init(uint32_t n) {
+            num_pages = n;
+            refcount.assign(n, 0);
+            page_hash.assign(n, 0);
+            lru_prev.assign(n, -1);
+            lru_next.assign(n, -1);
+            in_lru.assign(n, 0);
+            lru_head = lru_tail = -1;
+            hash_to_page.clear();
+            free_pages.clear();
+            free_pages.reserve(n);
+            for (int64_t i = (int64_t)n - 1; i >= 0; --i) free_pages.push_back((uint32_t)i);
+        }
+
+        void lru_remove(int32_t p) {
+            if (!in_lru[(size_t)p]) return;
+            int32_t pr = lru_prev[(size_t)p];
+            int32_t nx = lru_next[(size_t)p];
+            if (pr >= 0) lru_next[(size_t)pr] = nx; else lru_head = nx;
+            if (nx >= 0) lru_prev[(size_t)nx] = pr; else lru_tail = pr;
+            lru_prev[(size_t)p] = lru_next[(size_t)p] = -1;
+            in_lru[(size_t)p] = 0;
+        }
+
+        void lru_push_front(int32_t p) {
+            if (in_lru[(size_t)p]) lru_remove(p);
+            lru_prev[(size_t)p] = -1;
+            lru_next[(size_t)p] = lru_head;
+            if (lru_head >= 0) lru_prev[(size_t)lru_head] = p; else lru_tail = p;
+            lru_head = p;
+            in_lru[(size_t)p] = 1;
+        }
+
+        int32_t alloc_page() {
+            uint32_t p = 0;
+            if (!free_pages.empty()) {
+                p = free_pages.back();
+                free_pages.pop_back();
+            } else if (lru_tail >= 0) {
+                p = (uint32_t)lru_tail;
+                lru_remove((int32_t)p);
+                uint64_t old_h = page_hash[(size_t)p];
+                if (old_h != 0) {
+                    auto it = hash_to_page.find(old_h);
+                    if (it != hash_to_page.end() && it->second == p) hash_to_page.erase(it);
+                    page_hash[(size_t)p] = 0;
+                }
+            } else {
+                return -1; // All physical pages currently pinned by active slots!
+            }
+            refcount[(size_t)p] = 1;
+            page_hash[(size_t)p] = 0;
+            return (int32_t)p;
+        }
+
+        void retain_page(uint32_t p) {
+            if (refcount[(size_t)p] == 0) lru_remove((int32_t)p);
+            refcount[(size_t)p]++;
+        }
+
+        void release_page(uint32_t p) {
+            if (refcount[(size_t)p] == 0) return;
+            if (--refcount[(size_t)p] == 0) {
+                if (page_hash[(size_t)p] != 0) lru_push_front((int32_t)p);
+                else free_pages.push_back(p);
+            }
+        }
+
+        void register_hash(uint32_t p, uint64_t h) {
+            if (h == 0) return;
+            if (page_hash[(size_t)p] == h) return;
+            if (page_hash[(size_t)p] != 0) {
+                auto it = hash_to_page.find(page_hash[(size_t)p]);
+                if (it != hash_to_page.end() && it->second == p) hash_to_page.erase(it);
+            }
+            page_hash[(size_t)p] = h;
+            hash_to_page[h] = p;
+        }
+
+        int32_t find_hash(uint64_t h) const {
+            auto it = hash_to_page.find(h);
+            return (it == hash_to_page.end()) ? -1 : (int32_t)it->second;
+        }
+    };
+    PagedKvPool kv_pool;
+
+    struct AgentSlot {
+        bool in_use = false;
+        int seq_len = 0;
+        std::vector<uint32_t> phys_pages;
+        int last_prefix_hit = 0;
+    };
+    std::vector<AgentSlot> agent_slots;
+
+    struct SlotGdpCheckpoint {
+        uint64_t hash = 0;
+        int token_count = 0;
+        uint64_t lru_tick = 0;
+        std::vector<uint8_t> gdp_conv;
+        std::vector<uint8_t> gdp_ssm;
+    };
+    std::unordered_map<uint64_t, SlotGdpCheckpoint> slot_gdp_cache;
+    uint64_t gdp_cache_tick = 0;
+    PrefixCacheStats prefix_stats{};
+
+    void write_slot_pt_entry(int slot, uint32_t lpage, uint32_t ppage) {
+        int32_t* pt = static_cast<int32_t*>(b_page_table.contents);
+        pt[(size_t)slot * pt_stride + lpage] = (int32_t)ppage;
+    }
+
+    void zero_slot_gdp_state(int slot) {
+        const size_t conv_slot_bytes = (size_t)gdp_conv_dim * 3 * 2;
+        const size_t ssm_bytes = (size_t)gdp_H * gdp_dv * gdp_dk * 4;
+        for (auto& st : gdp_states) {
+            std::memset(static_cast<uint8_t*>(st.conv_state.contents) + (size_t)(slot * 2) * conv_slot_bytes,
+                        0, conv_slot_bytes);
+            std::memset(static_cast<uint8_t*>(st.ssm_state.contents) + (size_t)slot * ssm_bytes,
+                        0, ssm_bytes);
+        }
+    }
+
+    void save_slot_gdp_checkpoint(int slot, uint64_t hash, int token_count) {
+        if (hash == 0 || cfg.max_prefix_checkpoints <= 0) return;
+        auto it = slot_gdp_cache.find(hash);
+        if (it != slot_gdp_cache.end()) {
+            it->second.lru_tick = ++gdp_cache_tick;
+            return;
+        }
+        while ((int)slot_gdp_cache.size() >= cfg.max_prefix_checkpoints && !slot_gdp_cache.empty()) {
+            auto victim = slot_gdp_cache.begin();
+            for (auto iter = slot_gdp_cache.begin(); iter != slot_gdp_cache.end(); ++iter) {
+                if (iter->second.lru_tick < victim->second.lru_tick) victim = iter;
+            }
+            slot_gdp_cache.erase(victim);
+        }
+        SlotGdpCheckpoint cp;
+        cp.hash = hash;
+        cp.token_count = token_count;
+        cp.lru_tick = ++gdp_cache_tick;
+        const size_t conv_slot_bytes = (size_t)gdp_conv_dim * 3 * 2;
+        const size_t ssm_bytes = (size_t)gdp_H * gdp_dv * gdp_dk * 4;
+        cp.gdp_conv.resize(gdp_states.size() * conv_slot_bytes);
+        cp.gdp_ssm.resize(gdp_states.size() * ssm_bytes);
+        for (size_t i = 0; i < gdp_states.size(); i++) {
+            std::memcpy(cp.gdp_conv.data() + i * conv_slot_bytes,
+                        static_cast<const uint8_t*>(gdp_states[i].conv_state.contents) + (size_t)(slot * 2) * conv_slot_bytes,
+                        conv_slot_bytes);
+            std::memcpy(cp.gdp_ssm.data() + i * ssm_bytes,
+                        static_cast<const uint8_t*>(gdp_states[i].ssm_state.contents) + (size_t)slot * ssm_bytes,
+                        ssm_bytes);
+        }
+        slot_gdp_cache.emplace(hash, std::move(cp));
+    }
+
+    void restore_slot_gdp_checkpoint(int slot, const SlotGdpCheckpoint& cp) {
+        const size_t conv_slot_bytes = (size_t)gdp_conv_dim * 3 * 2;
+        const size_t ssm_bytes = (size_t)gdp_H * gdp_dv * gdp_dk * 4;
+        for (size_t i = 0; i < gdp_states.size(); i++) {
+            std::memcpy(static_cast<uint8_t*>(gdp_states[i].conv_state.contents) + (size_t)(slot * 2) * conv_slot_bytes,
+                        cp.gdp_conv.data() + i * conv_slot_bytes, conv_slot_bytes);
+            std::memcpy(static_cast<uint8_t*>(gdp_states[i].ssm_state.contents) + (size_t)slot * ssm_bytes,
+                        cp.gdp_ssm.data() + i * ssm_bytes, ssm_bytes);
+        }
+    }
+
+    void release_slot_pages(int slot) {
+        if (slot < 0 || slot >= (int)agent_slots.size()) return;
+        for (uint32_t pp : agent_slots[(size_t)slot].phys_pages) {
+            kv_pool.release_page(pp);
+        }
+        agent_slots[(size_t)slot].phys_pages.clear();
+        agent_slots[(size_t)slot].seq_len = 0;
+    }
+
+    bool ensure_slot_pages(int slot, int required_tokens, std::string* err) {
+        uint32_t need_pages = (uint32_t)(((uint64_t)required_tokens + PAGE - 1) / PAGE);
+        if (need_pages > pt_stride) {
+            if (err) *err = fmt_str("slot %d exceeded max_seq_len (%d)", slot, (int)MAX_SEQ);
+            return false;
+        }
+        auto& pages = agent_slots[(size_t)slot].phys_pages;
+        while (pages.size() < need_pages) {
+            int32_t pp = kv_pool.alloc_page();
+            if (pp < 0) {
+                if (err) *err = "1M paged KV pool exhausted (all physical pages pinned by active slots)";
+                return false;
+            }
+            uint32_t lp = (uint32_t)pages.size();
+            pages.push_back((uint32_t)pp);
+            write_slot_pt_entry(slot, lp, (uint32_t)pp);
+        }
+        return true;
+    }
+
+    int alloc_slot() {
+        for (int s = 0; s < (int)agent_slots.size(); ++s) {
+            if (!agent_slots[(size_t)s].in_use) {
+                agent_slots[(size_t)s].in_use = true;
+                agent_slots[(size_t)s].seq_len = 0;
+                agent_slots[(size_t)s].phys_pages.clear();
+                agent_slots[(size_t)s].last_prefix_hit = 0;
+                zero_slot_gdp_state(s);
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    void free_slot(int slot) {
+        if (slot < 0 || slot >= (int)agent_slots.size()) return;
+        release_slot_pages(slot);
+        agent_slots[(size_t)slot].in_use = false;
+    }
+
+    PrefixCacheStats compute_prefix_cache_stats() const {
+        PrefixCacheStats st = prefix_stats;
+        st.total_phys_pages = kv_pool.num_pages;
+        st.used_phys_pages = 0;
+        st.shared_phys_pages = 0;
+        st.cached_phys_pages = kv_pool.hash_to_page.size();
+        st.gdp_checkpoints = slot_gdp_cache.size();
+        for (uint32_t p = 0; p < kv_pool.num_pages; ++p) {
+            if (kv_pool.refcount[p] > 0) st.used_phys_pages++;
+            if (kv_pool.refcount[p] >= 2) st.shared_phys_pages++;
+        }
+        return st;
+    }
+
     int seq_len = 0;
     int mtp_seq_len = 0;
     bool mtp_enabled = false;
@@ -1649,10 +1897,12 @@ struct Engine::Impl {
     // -----------------------------------------------------------------------
     // GDP
     // -----------------------------------------------------------------------
-    void enc_gdp(Ctx& ctx, int gdp_idx, uint32_t T, bool verify_mode, bool use_per_layer_raw) {
+    void enc_gdp(Ctx& ctx, int gdp_idx, uint32_t T, bool verify_mode, bool use_per_layer_raw,
+                 int slot_id = 0, bool is_batch = false) {
         GdpState& st = gdp_states[gdp_idx];
         const BlockWeights& bw = blocks[st.block];
         id<MTLBuffer> raw_buf = use_per_layer_raw ? st.raw_qkv : b_gdp_qkv;
+        const NSUInteger ssm_slot_off = (NSUInteger)slot_id * (NSUInteger)gdp_H * gdp_dv * gdp_dk * 4;
 
         WRef wqg = make_wref(bw.gdp_wqkv_gate);
         enc_linear(ctx, b_x_mixer, 0, T, D, wqg, raw_buf, 0, false);
@@ -1665,9 +1915,19 @@ struct Engine::Impl {
             p.conv_dim = gdp_conv_dim;
             p.kernel_size = gdp_K;
             p.is_prefill = 0; // state carried in conv_state; reset() zeroes it
-            p.state_slot = 0;
+            p.state_slot = (uint32_t)(slot_id * 2);
             p.pad0 = gdp_qkv_dim;
-            if (T >= 16) {
+            if (is_batch) {
+                set_pipe(ctx, "gdp_causal_conv1d_silu_batch");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, raw_buf, 0, 1);
+                bind_desc(e, bw.gdp_conv, 2);
+                bind(e, st.conv_state, 0, 3);
+                bind(e, b_gdp_conv, 0, 4);
+                bind(e, b_batch_slots, 0, 5);
+                dispatch(e, ceil_div(gdp_conv_dim, 256), T, 1, 256);
+            } else if (T >= 16) {
                 set_pipe(ctx, "gdp_causal_conv1d_silu_prefill");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
                 set_params(e, p);
@@ -1704,7 +1964,27 @@ struct Engine::Impl {
             p.save_snapshots = verify_mode ? 1u : 0u;
             p.q_scale = 1.0f / std::sqrt((float)gdp_dk);
             p.l2_eps = 1e-6f;
-            if (T > 4 && !verify_mode) {
+            if (is_batch) {
+                set_pipe(ctx, "gdp_prep_norms");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_gdp_conv, 0, 1);
+                bind(e, b_gdp_decay_beta, 0, 2);
+                bind_desc(e, bw.gdp_A_log, 3);
+                bind_desc(e, bw.gdp_dt_bias, 4);
+                bind(e, b_gdp_prep, 0, 5);
+                dispatch(e, T * gdp_H, 1, 1, 128);
+
+                set_pipe(ctx, "gdp_recurrent_update_batch");
+                e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_gdp_conv, 0, 1);
+                bind(e, b_gdp_prep, 0, 2);
+                bind(e, st.ssm_state, 0, 3);
+                bind(e, b_gdp_y, 0, 4);
+                bind(e, b_batch_slots, 0, 5);
+                dispatch(e, gdp_H, ceil_div(gdp_dv, 16), T, 128);
+            } else if (T > 4 && !verify_mode) {
                 set_pipe(ctx, "gdp_prep_norms");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
                 set_params(e, p);
@@ -1720,7 +2000,7 @@ struct Engine::Impl {
                 set_params(e, p);
                 bind(e, b_gdp_conv, 0, 1);
                 bind(e, b_gdp_prep, 0, 2);
-                bind(e, st.ssm_state, 0, 3);
+                bind(e, st.ssm_state, ssm_slot_off, 3);
                 bind(e, b_gdp_y, 0, 4);
                 dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
             } else {
@@ -1731,7 +2011,7 @@ struct Engine::Impl {
                 bind(e, b_gdp_decay_beta, 0, 2);
                 bind_desc(e, bw.gdp_A_log, 3);
                 bind_desc(e, bw.gdp_dt_bias, 4);
-                bind(e, st.ssm_state, 0, 5);
+                bind(e, st.ssm_state, ssm_slot_off, 5);
                 bind(e, b_gdp_y, 0, 6);
                 bind(e, st.ssm_snap, 0, 7);
                 dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
@@ -1957,6 +2237,30 @@ struct Engine::Impl {
                 bind(e, b_dsa_topk, 0, 6);
                 bind(e, b_dsa_attn_out, 0, 7);
                 dispatch(e, ceil_div(dsa_H, 4), T, 1, 128);
+            } else if (!use_int8_kv && T > 8 && dsa_H == 16 && dsa_d == 256) {
+                // M5 NAX Flash-MQA for FP16 KV (identity page_table[0])!
+                DsaPagedParams pp{};
+                pp.T = T;
+                pp.slot_id = 0;
+                pp.seq_offset = (uint32_t)seq_offset;
+                pp.total_len = total_len;
+                pp.num_heads = dsa_H;
+                pp.head_dim = dsa_d;
+                pp.topk = dsa_topk;
+                pp.pt_stride = pt_stride;
+                pp.use_sparse = use_sparse ? 1u : 0u;
+                pp.scale = scale;
+                pp.q_stride = dsa_wqkv_dim;
+                set_pipe(ctx, "dsa_sparse_mqa_nax_paged_f16");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, pp);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                bind(e, b_dsa_attn_out, 0, 5);
+                bind(e, b_page_table, 0, 6);
+                dispatch(e, T, 1, 1, 128);
             } else {
                 set_pipe(ctx, "dsa_sparse_mqa_fwd");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
@@ -2037,6 +2341,243 @@ struct Engine::Impl {
             bind(e, ds.k_idx_cache, 0, 4);
             dispatch(e, T, 1, 1, 128);
         }
+    }
+
+    // Paged & Continuous-Batching DSA encoder (handles single-slot paged 1M KV
+    // AND C=1..4 concurrent agents with per-slot page tables & independent lengths).
+    void enc_dsa_paged(Ctx& ctx, int dsa_idx, uint32_t T, int slot_id, int seq_offset,
+                       bool is_batch, uint32_t batch_max_len,
+                       id<MTLBuffer> x_in, id<MTLBuffer> mixer_out) {
+        DsaState& ds = dsa_states[dsa_idx];
+        const DsaWeights& dw = ds.is_mtp ? mtp.dsa : blocks[ds.block].dsa;
+        uint32_t total_len = is_batch ? batch_max_len : ((uint32_t)seq_offset + T);
+        bool use_sparse = (total_len > dsa_topk);
+        float scale = 1.0f / std::sqrt((float)dsa_d);
+
+        WRef wqkv = make_wref(dw.wqkv);
+        enc_linear(ctx, x_in, 0, T, D, wqkv, b_dsa_qkv, 0, false);
+
+        DsaPagedParams pp{};
+        pp.T = T;
+        pp.slot_id = (uint32_t)slot_id;
+        pp.seq_offset = (uint32_t)seq_offset;
+        pp.total_len = total_len;
+        pp.num_heads = dsa_H;
+        pp.head_dim = dsa_d;
+        pp.topk = dsa_topk;
+        pp.pt_stride = pt_stride;
+        pp.use_sparse = use_sparse ? 1u : 0u;
+        pp.num_splits = 16u;
+        pp.scale = scale;
+        pp.norm_eps = mc.dsa_index_norm_eps;
+        pp.q_stride = dsa_wqkv_dim;
+        pp.is_batch = is_batch ? 1u : 0u;
+
+        if (use_int8_kv) {
+            set_pipe(ctx, "dsa_kv_write_paged_i8");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, pp);
+            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d) * 2, 1);
+            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d + dsa_d) * 2, 2);
+            bind(e, ds.k_cache, 0, 3);
+            bind(e, ds.v_cache, 0, 4);
+            bind(e, ds.k_scales, 0, 5);
+            bind(e, ds.v_scales, 0, 6);
+            bind(e, b_page_table, 0, 7);
+            bind(e, b_batch_slots, 0, 8);
+            bind(e, b_batch_pos, 0, 9);
+            dispatch(e, T, 1, 1, 256);
+        } else {
+            set_pipe(ctx, "dsa_kv_write_paged_f16");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, pp);
+            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d) * 2, 1);
+            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d + dsa_d) * 2, 2);
+            bind(e, ds.k_cache, 0, 3);
+            bind(e, ds.v_cache, 0, 4);
+            bind(e, b_page_table, 0, 5);
+            bind(e, b_batch_slots, 0, 6);
+            bind(e, b_batch_pos, 0, 7);
+            dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
+        }
+
+        WRef wk = make_wref(dw.wk);
+        enc_linear(ctx, x_in, 0, T, D, wk, b_dsa_k_idx, 0, false);
+
+        DsaPagedParams ip = pp;
+        ip.num_heads = dsa_Hidx;
+        ip.head_dim = dsa_didx;
+        ip.scale = (1.0f / std::sqrt((float)dsa_didx)) * (1.0f / std::sqrt((float)dsa_Hidx));
+        {
+            set_pipe(ctx, "dsa_indexer_k_norm_write_paged");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, ip);
+            bind(e, b_dsa_k_idx, 0, 1);
+            bind_desc(e, dw.knorm_w, 2);
+            bind_desc(e, dw.knorm_b, 3);
+            bind(e, ds.k_idx_cache, 0, 4);
+            bind(e, b_page_table, 0, 5);
+            bind(e, b_batch_slots, 0, 6);
+            bind(e, b_batch_pos, 0, 7);
+            dispatch(e, T, 1, 1, 128);
+        }
+
+        if (use_sparse) {
+            enc_layer_norm_f16(ctx, T, D, mc.dsa_index_norm_eps, x_in, dw.qnorm_w, dw.qnorm_b,
+                               b_dsa_ln_x);
+            WRef wq_b = make_wref(dw.wq_b);
+            enc_linear(ctx, b_dsa_ln_x, 0, T, D, wq_b, b_dsa_q_idx, 0, false);
+            WRef wproj = make_wref(dw.wproj);
+            enc_linear(ctx, x_in, 0, T, D, wproj, b_dsa_w_idx, 0, true);
+
+            uint32_t T_tile = std::min<uint32_t>(
+                T, std::max<uint32_t>(1u, (uint32_t)(dsa_idx_scores_cap / std::max<uint32_t>(1u, total_len))));
+            for (uint32_t t0 = 0; t0 < T; t0 += T_tile) {
+                uint32_t T_sub = std::min<uint32_t>(T_tile, T - t0);
+                DsaPagedParams ip_sub = ip;
+                ip_sub.T = T_sub;
+                ip_sub.seq_offset = (uint32_t)seq_offset + t0;
+                ip_sub.total_len = total_len;
+                if (!is_batch && T_sub >= 8) {
+                    set_pipe(ctx, "dsa_indexer_scores_nax_paged");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ip_sub);
+                    bind(e, b_dsa_q_idx, (NSUInteger)t0 * dsa_Hidx * dsa_didx * 2, 1);
+                    bind(e, ds.k_idx_cache, 0, 2);
+                    bind(e, b_dsa_w_idx, (NSUInteger)t0 * dsa_Hidx * 4, 3);
+                    bind(e, b_dsa_idx_scores, 0, 4);
+                    bind(e, b_page_table, 0, 5);
+                    dispatch(e, ceil_div(total_len, 64), ceil_div(T_sub, 32), 1, 128);
+                } else {
+                    set_pipe(ctx, "dsa_indexer_scores_smallm_paged");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ip_sub);
+                    bind(e, b_dsa_q_idx, (NSUInteger)t0 * dsa_Hidx * dsa_didx * 2, 1);
+                    bind(e, ds.k_idx_cache, 0, 2);
+                    bind(e, b_dsa_w_idx, (NSUInteger)t0 * dsa_Hidx * 4, 3);
+                    bind(e, b_dsa_idx_scores, 0, 4);
+                    bind(e, b_page_table, 0, 5);
+                    bind(e, b_batch_slots, (NSUInteger)t0 * 4, 6);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 7);
+                    dispatch(e, ceil_div(total_len, 8), T_sub, 1, 256);
+                }
+                set_pipe(ctx, "dsa_indexer_radix_topk_paged");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, ip_sub);
+                bind(e, b_dsa_idx_scores, 0, 1);
+                bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
+                bind(e, b_batch_pos, (NSUInteger)t0 * 4, 3);
+                dispatch(e, T_sub, 1, 1, 256);
+            }
+        }
+
+        if (T <= 8 && total_len >= 128 && dsa_d == 256) {
+            const uint32_t NS = 16;
+            pp.num_splits = NS;
+            if (use_int8_kv) {
+                set_pipe(ctx, "dsa_mqa_decode_splitk_paged_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, pp);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, ds.k_scales, 0, 4);
+                bind(e, ds.v_scales, 0, 5);
+                bind(e, b_dsa_topk, 0, 6);
+                bind(e, b_dsa_split_out, 0, 7);
+                bind(e, b_dsa_split_m, 0, 8);
+                bind(e, b_dsa_split_l, 0, 9);
+                bind(e, b_page_table, 0, 10);
+                bind(e, b_batch_slots, 0, 11);
+                bind(e, b_batch_pos, 0, 12);
+                dispatch(e, dsa_H, NS, T, 32);
+            } else {
+                set_pipe(ctx, "dsa_mqa_decode_splitk_paged_f16");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, pp);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                bind(e, b_dsa_split_out, 0, 5);
+                bind(e, b_dsa_split_m, 0, 6);
+                bind(e, b_dsa_split_l, 0, 7);
+                bind(e, b_page_table, 0, 8);
+                bind(e, b_batch_slots, 0, 9);
+                bind(e, b_batch_pos, 0, 10);
+                dispatch(e, dsa_H, NS, T, 32);
+            }
+            DsaAttnParams cp{};
+            cp.T = T;
+            cp.num_heads = dsa_H;
+            cp.head_dim = dsa_d;
+            cp.pad1 = NS;
+            set_pipe(ctx, "dsa_mqa_decode_combine");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, cp);
+            bind(e, b_dsa_split_out, 0, 1);
+            bind(e, b_dsa_split_m, 0, 2);
+            bind(e, b_dsa_split_l, 0, 3);
+            bind(e, b_dsa_attn_out, 0, 4);
+            dispatch(e, dsa_H, T, 1, 32);
+        } else if (!is_batch && T > 8 && dsa_H == 16 && dsa_d == 256) {
+            if (use_int8_kv) {
+                set_pipe(ctx, "dsa_sparse_mqa_nax_paged_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, pp);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, ds.k_scales, 0, 4);
+                bind(e, ds.v_scales, 0, 5);
+                bind(e, b_dsa_topk, 0, 6);
+                bind(e, b_dsa_attn_out, 0, 7);
+                bind(e, b_page_table, 0, 8);
+                dispatch(e, T, 1, 1, 128);
+            } else {
+                set_pipe(ctx, "dsa_sparse_mqa_nax_paged_f16");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, pp);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                bind(e, b_dsa_attn_out, 0, 5);
+                bind(e, b_page_table, 0, 6);
+                dispatch(e, T, 1, 1, 128);
+            }
+        } else if (use_int8_kv) {
+            set_pipe(ctx, "dsa_sparse_mqa_fwd_paged_i8");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, pp);
+            bind(e, b_dsa_qkv, 0, 1);
+            bind(e, ds.k_cache, 0, 2);
+            bind(e, ds.v_cache, 0, 3);
+            bind(e, ds.k_scales, 0, 4);
+            bind(e, ds.v_scales, 0, 5);
+            bind(e, b_dsa_topk, 0, 6);
+            bind(e, b_dsa_attn_out, 0, 7);
+            bind(e, b_page_table, 0, 8);
+            bind(e, b_batch_slots, 0, 9);
+            bind(e, b_batch_pos, 0, 10);
+            dispatch(e, ceil_div(dsa_H, 4), T, 1, 128);
+        } else {
+            set_pipe(ctx, "dsa_sparse_mqa_fwd_paged_f16");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            set_params(e, pp);
+            bind(e, b_dsa_qkv, 0, 1);
+            bind(e, ds.k_cache, 0, 2);
+            bind(e, ds.v_cache, 0, 3);
+            bind(e, b_dsa_topk, 0, 4);
+            bind(e, b_dsa_attn_out, 0, 5);
+            bind(e, b_page_table, 0, 6);
+            bind(e, b_batch_slots, 0, 7);
+            bind(e, b_batch_pos, 0, 8);
+            dispatch(e, ceil_div(dsa_H, 4), T, 1, 128);
+        }
+
+        WRef wo = make_wref(dw.wo);
+        enc_linear(ctx, b_dsa_attn_out, 0, T, dsa_H * dsa_d, wo, mixer_out, 0, false);
     }
 
     // -----------------------------------------------------------------------
@@ -2372,7 +2913,9 @@ struct Engine::Impl {
     // Leaves final normalized hidden state directly in b_target_hidden!
     // -----------------------------------------------------------------------
     int enc_target_blocks(Ctx& ctx, uint32_t T, int seq_offset, bool verify_mode,
-                          const std::unordered_map<int, id<MTLBuffer>>* block_dumps) {
+                          const std::unordered_map<int, id<MTLBuffer>>* block_dumps,
+                          int slot_id = 0, bool is_batch = false, uint32_t batch_max_len = 0,
+                          bool use_paged = false) {
         int cur = 0;
         const uint32_t s3d = S * D;
         const int NB = (int)blocks.size();
@@ -2410,10 +2953,14 @@ struct Engine::Impl {
 
             if (bw.mixer_type == MCHK_MIXER_GDP) {
                 int gi = block_to_gdp[b];
-                enc_gdp(ctx, gi, T, verify_mode, T <= MVR);
+                enc_gdp(ctx, gi, T, verify_mode, (!is_batch && slot_id == 0 && T <= MVR), slot_id, is_batch);
             } else {
                 int di = block_to_dsa[b];
-                enc_dsa(ctx, di, T, seq_offset, b_x_mixer, b_mixer_out);
+                if (use_paged || is_batch || slot_id != 0) {
+                    enc_dsa_paged(ctx, di, T, slot_id, seq_offset, is_batch, batch_max_len, b_x_mixer, b_mixer_out);
+                } else {
+                    enc_dsa(ctx, di, T, seq_offset, b_x_mixer, b_mixer_out);
+                }
             }
 
             int nxt = 1 - cur;
@@ -2483,10 +3030,13 @@ struct Engine::Impl {
     }
 
     void run_target_core(Ctx& ctx, uint32_t T, int seq_offset, bool verify_mode, int& out_cur,
-                         const std::unordered_map<int, id<MTLBuffer>>* block_dumps = nullptr) {
+                         const std::unordered_map<int, id<MTLBuffer>>* block_dumps = nullptr,
+                         int slot_id = 0, bool is_batch = false, uint32_t batch_max_len = 0,
+                         bool use_paged = false) {
         enc_embed(ctx, b_ids, 0, T, b_embed, 0);
         enc_wide_init(ctx, T, b_embed, b_streams[0]);
-        out_cur = enc_target_blocks(ctx, T, seq_offset, verify_mode, block_dumps);
+        out_cur = enc_target_blocks(ctx, T, seq_offset, verify_mode, block_dumps,
+                                    slot_id, is_batch, batch_max_len, use_paged);
     }
 
     void enc_final_readout(Ctx& ctx, uint32_t T, int cur) {
@@ -2698,12 +3248,19 @@ struct Engine::Impl {
             "linear_mxfp3_gemm_nax", "linear_mxfp3_gemm_nax_preq",
             "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
             "gdp_causal_conv1d_silu_prefill", "gdp_conv_state_save",
+            "gdp_causal_conv1d_silu_batch", "gdp_recurrent_update_batch",
             "gdp_prep_norms", "gdp_recurrent_update", "gdp_recurrent_update_fast",
             "gdp_gated_rms_norm", "dsa_kv_write_f16", "dsa_kv_write_i8",
-            "dsa_indexer_k_norm_write", "dsa_indexer_topk",
+            "dsa_kv_write_paged_f16", "dsa_kv_write_paged_i8",
+            "dsa_indexer_k_norm_write", "dsa_indexer_k_norm_write_paged", "dsa_indexer_topk",
             "dsa_indexer_scores_nax", "dsa_indexer_scores_smallm", "dsa_indexer_radix_topk",
+            "dsa_indexer_scores_nax_paged", "dsa_indexer_scores_smallm_paged", "dsa_indexer_radix_topk_paged",
             "dsa_sparse_mqa_fwd", "dsa_sparse_mqa_fwd_i8", "dsa_sparse_mqa_nax_i8",
-            "dsa_mqa_decode_splitk", "dsa_mqa_decode_splitk_i8", "dsa_mqa_decode_combine",
+            "dsa_sparse_mqa_nax_paged_f16", "dsa_sparse_mqa_nax_paged_i8",
+            "dsa_sparse_mqa_fwd_paged_f16", "dsa_sparse_mqa_fwd_paged_i8",
+            "dsa_mqa_decode_splitk", "dsa_mqa_decode_splitk_i8",
+            "dsa_mqa_decode_splitk_paged_f16", "dsa_mqa_decode_splitk_paged_i8",
+            "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
             "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
             "moe_grouped_w2_simt", "moe_grouped_w2_nax", "moe_experts_w2_reduce"
@@ -2761,7 +3318,9 @@ struct Engine::Impl {
         alloc(b_dsa_w_idx, "dsa_w_idx", (size_t)C * dsa_Hidx * f32);
         alloc(b_dsa_attn_out, "dsa_attn_out", (size_t)C * dsa_H * dsa_d * half);
         alloc(b_dsa_topk, "dsa_topk", (size_t)C * dsa_topk * 4);
-        dsa_idx_scores_cap = std::max<size_t>((size_t)16 * 1024 * 1024, (size_t)cfg.max_seq_len);
+        dsa_idx_scores_cap = (cfg.max_seq_len >= 524288)
+                                 ? std::max<size_t>((size_t)32 * 1024 * 1024, (size_t)cfg.max_seq_len)
+                                 : std::max<size_t>((size_t)16 * 1024 * 1024, (size_t)cfg.max_seq_len);
         alloc(b_dsa_idx_scores, "dsa_idx_scores", dsa_idx_scores_cap * 2);
         alloc(b_dsa_split_out, "dsa_split_out", (size_t)8 * dsa_H * 16 * dsa_d * f32);
         alloc(b_dsa_split_m, "dsa_split_m", (size_t)8 * dsa_H * 16 * f32);
@@ -2830,6 +3389,24 @@ struct Engine::Impl {
             if (parsed >= 128 && parsed <= V) draft_vocab_limit = (parsed / 128u) * 128u;
         }
 
+        // Multi-slot paged KV pool (up to 4 concurrent agents sharing 1M-token KV pool!)
+        MAX_SLOTS = (uint32_t)std::max(1, std::min(8, cfg.max_slots));
+        num_phys_pages = MAX_SEQ / PAGE;
+        pt_stride = num_phys_pages;
+        alloc(b_page_table, "page_table", (size_t)MAX_SLOTS * pt_stride * 4);
+        alloc(b_batch_slots, "batch_slots", 8 * 4);
+        alloc(b_batch_pos, "batch_pos", 8 * 4);
+        {
+            int32_t* pt = static_cast<int32_t*>(b_page_table.contents);
+            for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+                for (uint32_t p = 0; p < pt_stride; ++p) pt[(size_t)s * pt_stride + p] = (int32_t)p;
+            }
+        }
+        kv_pool.init(num_phys_pages);
+        agent_slots.assign(MAX_SLOTS, AgentSlot{});
+        slot_gdp_cache.clear();
+        prefix_stats = PrefixCacheStats{};
+
         // Per-layer GDP states + DSA caches.
         block_to_gdp.assign(blocks.size(), -1);
         block_to_dsa.assign(blocks.size(), -1);
@@ -2841,8 +3418,8 @@ struct Engine::Impl {
             if (bw.mixer_type == MCHK_MIXER_GDP) {
                 GdpState st;
                 st.block = (int)b;
-                st.conv_state = new_buf("gdp.conv_state", (size_t)2 * gdp_conv_dim * 3 * half);
-                st.ssm_state = new_buf("gdp.ssm_state", (size_t)gdp_H * gdp_dv * gdp_dk * f32);
+                st.conv_state = new_buf("gdp.conv_state", (size_t)MAX_SLOTS * 2 * gdp_conv_dim * 3 * half);
+                st.ssm_state = new_buf("gdp.ssm_state", (size_t)MAX_SLOTS * gdp_H * gdp_dv * gdp_dk * f32);
                 st.ssm_snap = new_buf("gdp.ssm_snap", (size_t)MVR * gdp_H * gdp_dv * gdp_dk * f32);
                 st.raw_qkv = new_buf("gdp.raw_qkv", (size_t)MVR * gdp_qkv_dim * half);
                 std::memset(st.conv_state.contents, 0, st.conv_state.length);
@@ -2997,8 +3574,13 @@ struct Engine::Impl {
 
         for (int s = start_pos; s < L;) {
             int T = std::min(chunk, L - s);
-            if (prefix_cache_enabled && checkpoint_target > s && s + T > checkpoint_target) {
-                T = checkpoint_target - s;
+            if (prefix_cache_enabled) {
+                // Align intermediate checkpoints at 512-tok boundaries (up to 2048) and chunk
+                // boundaries thereafter so multi-agent shared prefixes hit at 512/1K/2K/4K+!
+                int next_stride = (s < 2048) ? 512 : chunk;
+                int next_cp = ((s / next_stride) + 1) * next_stride;
+                if (next_cp < L && s + T > next_cp) T = next_cp - s;
+                if (checkpoint_target > s && s + T > checkpoint_target) T = checkpoint_target - s;
             }
             bool is_last = (s + T == L);
             int Tm = mtp_enabled ? std::min(T, std::max(0, L - 1 - s)) : 0;
@@ -3124,6 +3706,181 @@ struct Engine::Impl {
         saved_rows = 1;
         last_logits_ptr = (const float*)b_logits_last.contents;
         std::memcpy(b_prev_hidden.contents, b_target_hidden.contents, (size_t)D * 2);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-slot Paged Prefill (Zero-Copy Shared Prefix Cache across 4 agents!)
+    // -----------------------------------------------------------------------
+    bool prefill_slot(int slot, const std::vector<int32_t>& tokens, int32_t* out_next_token,
+                      std::string* err) {
+        if (slot < 0 || slot >= (int)agent_slots.size() || !agent_slots[(size_t)slot].in_use) {
+            if (err) *err = fmt_str("prefill_slot: invalid or unallocated slot %d", slot);
+            return false;
+        }
+        const int L = (int)tokens.size();
+        if (L <= 0 || L > (int)MAX_SEQ) {
+            if (err) *err = fmt_str("prefill_slot: invalid prompt len %d (max %u)", L, MAX_SEQ);
+            return false;
+        }
+        release_slot_pages(slot);
+        prefix_stats.total_prefill_tokens += (uint64_t)L;
+
+        const int page_sz = (int)PAGE;
+        std::vector<uint64_t> page_hashes = compute_page_hashes(tokens, page_sz);
+        int start_pos = 0;
+        int hit_pages = 0;
+
+        if (prefix_cache_enabled && !page_hashes.empty()) {
+            // Find longest full-page prefix (< L) where ALL KV pages AND a GDP checkpoint exist!
+            int max_full = (L - 1) / page_sz;
+            int cont_kv_pages = 0;
+            for (int p = 0; p < max_full; ++p) {
+                if (kv_pool.find_hash(page_hashes[(size_t)p]) >= 0) cont_kv_pages = p + 1;
+                else break;
+            }
+            for (int p = cont_kv_pages - 1; p >= 0; --p) {
+                auto it = slot_gdp_cache.find(page_hashes[(size_t)p]);
+                if (it != slot_gdp_cache.end() && it->second.token_count == (p + 1) * page_sz) {
+                    hit_pages = p + 1;
+                    it->second.lru_tick = ++gdp_cache_tick;
+                    restore_slot_gdp_checkpoint(slot, it->second);
+                    break;
+                }
+            }
+            if (hit_pages > 0) {
+                auto& spages = agent_slots[(size_t)slot].phys_pages;
+                spages.reserve((size_t)((L + page_sz - 1) / page_sz));
+                for (int p = 0; p < hit_pages; ++p) {
+                    int32_t pp = kv_pool.find_hash(page_hashes[(size_t)p]);
+                    kv_pool.retain_page((uint32_t)pp);
+                    spages.push_back((uint32_t)pp);
+                    write_slot_pt_entry(slot, (uint32_t)p, (uint32_t)pp);
+                }
+                start_pos = hit_pages * page_sz;
+                prefix_stats.prefix_hit_tokens += (uint64_t)start_pos;
+            }
+        }
+        if (start_pos == 0) {
+            zero_slot_gdp_state(slot);
+        }
+        agent_slots[(size_t)slot].last_prefix_hit = start_pos;
+        agent_slots[(size_t)slot].seq_len = start_pos;
+
+        if (!ensure_slot_pages(slot, L, err)) return false;
+
+        const int chunk = (int)C;
+        const int checkpoint_target = (prefix_cache_enabled && L > page_sz) ? (((L - 1) / page_sz) * page_sz) : 0;
+
+        for (int s = start_pos; s < L;) {
+            int T = std::min(chunk, L - s);
+            if (prefix_cache_enabled) {
+                // Align intermediate checkpoints at 512-tok boundaries (up to 2048) and chunk
+                // boundaries thereafter so multi-agent shared prefixes hit at 512/1K/2K/4K+!
+                int next_stride = (s < 2048) ? 512 : chunk;
+                int next_cp = ((s / next_stride) + 1) * next_stride;
+                if (next_cp < L && s + T > next_cp) T = next_cp - s;
+                if (checkpoint_target > s && s + T > checkpoint_target) T = checkpoint_target - s;
+            }
+            bool is_last = (s + T == L);
+            int32_t* idp = (int32_t*)b_ids.contents;
+            for (int j = 0; j < T; j++) idp[j] = tokens[(size_t)(s + j)];
+
+            Ctx ctx = make_ctx();
+            int cur = 0;
+            run_target_core(ctx, (uint32_t)T, s, false, cur, nullptr, slot, false, 0, true);
+            enc_final_readout(ctx, (uint32_t)T, cur);
+            if (is_last) {
+                enc_lm_head(ctx, 1, b_target_hidden, (NSUInteger)(T - 1) * D, b_logits_last, 0);
+                enc_argmax_f32(ctx, 1, V, V, b_logits_last, 0, b_verify_top1, 0);
+            }
+            ctx.end();
+            if (!finish_ctx(ctx, err)) return false;
+
+            int new_len = s + T;
+            agent_slots[(size_t)slot].seq_len = new_len;
+            if (prefix_cache_enabled) {
+                int p_start = s / page_sz;
+                int p_end = new_len / page_sz;
+                for (int p = p_start; p < p_end; ++p) {
+                    if (p < (int)page_hashes.size()) {
+                        uint32_t pp = agent_slots[(size_t)slot].phys_pages[(size_t)p];
+                        kv_pool.register_hash(pp, page_hashes[(size_t)p]);
+                    }
+                }
+                if (p_end > 0 && (new_len % page_sz) == 0 && new_len < L) {
+                    save_slot_gdp_checkpoint(slot, page_hashes[(size_t)(p_end - 1)], new_len);
+                }
+            }
+            s = new_len;
+        }
+        last_logits_ptr = (const float*)b_logits_last.contents;
+        saved_rows = 1;
+        if (out_next_token != nullptr) {
+            *out_next_token = ((const int32_t*)b_verify_top1.contents)[0];
+        }
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // True Continuous Batching Decode Step (C = 1..4 concurrent agents!)
+    // Amortizes ALL dense trunk + LM head reads + shared experts across batch!
+    // -----------------------------------------------------------------------
+    bool decode_batch(const std::vector<int>& active_slots,
+                      const std::vector<int32_t>& token_ids,
+                      std::vector<int32_t>& out_next_tokens,
+                      std::string* err) {
+        const size_t B = active_slots.size();
+        if (B == 0 || B != token_ids.size() || B > (size_t)MAX_SLOTS || B > 8) {
+            if (err) *err = "decode_batch: invalid batch size";
+            return false;
+        }
+        uint32_t batch_max_len = 0;
+        int32_t* idp = (int32_t*)b_ids.contents;
+        uint32_t* sp = (uint32_t*)b_batch_slots.contents;
+        uint32_t* pp = (uint32_t*)b_batch_pos.contents;
+        for (size_t i = 0; i < B; ++i) {
+            int s = active_slots[i];
+            if (s < 0 || s >= (int)agent_slots.size() || !agent_slots[(size_t)s].in_use) {
+                if (err) *err = fmt_str("decode_batch: inactive slot %d", s);
+                return false;
+            }
+            int pos = agent_slots[(size_t)s].seq_len;
+            if (!ensure_slot_pages(s, pos + 1, err)) return false;
+            idp[i] = token_ids[i];
+            sp[i] = (uint32_t)s;
+            pp[i] = (uint32_t)pos;
+            batch_max_len = std::max<uint32_t>(batch_max_len, (uint32_t)(pos + 1));
+        }
+
+        Ctx ctx = make_ctx();
+        int cur = 0;
+        if (B == 1) {
+            // Exact T=1 single-slot fast path (ZERO C=1 regression!)
+            int s0 = active_slots[0];
+            int pos0 = agent_slots[(size_t)s0].seq_len;
+            run_target_core(ctx, 1, pos0, false, cur, nullptr, s0, false, 0, true);
+            enc_final_readout(ctx, 1, cur);
+            enc_lm_head(ctx, 1, b_target_hidden, 0, b_logits_last, 0);
+            enc_argmax_f32(ctx, 1, V, V, b_logits_last, 0, b_verify_top1, 0);
+        } else {
+            run_target_core(ctx, (uint32_t)B, 0, false, cur, nullptr, 0, true, batch_max_len, true);
+            enc_final_readout(ctx, (uint32_t)B, cur);
+            enc_lm_head(ctx, (uint32_t)B, b_target_hidden, 0, b_logits_verify, 0);
+            enc_argmax_f32(ctx, (uint32_t)B, V, V, b_logits_verify, 0, b_verify_top1, 0);
+        }
+        ctx.end();
+        if (!finish_ctx(ctx, err)) return false;
+
+        out_next_tokens.resize(B);
+        const int32_t* top1 = (const int32_t*)b_verify_top1.contents;
+        for (size_t i = 0; i < B; ++i) {
+            agent_slots[(size_t)active_slots[i]].seq_len += 1;
+            out_next_tokens[i] = top1[i];
+        }
+        last_logits_ptr = (B == 1) ? (const float*)b_logits_last.contents
+                                   : (const float*)b_logits_verify.contents;
+        saved_rows = (int)B;
         return true;
     }
 
@@ -4293,6 +5050,41 @@ uint64_t Engine::kv_cache_bytes() const {
 
 uint64_t Engine::state_bytes() const {
     return impl_ ? impl_->state_bytes : 0;
+}
+
+int Engine::alloc_slot() {
+    return impl_ ? impl_->alloc_slot() : -1;
+}
+
+void Engine::free_slot(int slot) {
+    if (impl_) impl_->free_slot(slot);
+}
+
+int Engine::slot_seq_len(int slot) const {
+    if (!impl_ || slot < 0 || slot >= (int)impl_->agent_slots.size()) return 0;
+    return impl_->agent_slots[(size_t)slot].seq_len;
+}
+
+bool Engine::prefill_slot(int slot, const std::vector<int32_t>& token_ids,
+                          int32_t* out_next_token, std::string* err) {
+    if (!impl_) return false;
+    return impl_->prefill_slot(slot, token_ids, out_next_token, err);
+}
+
+bool Engine::decode_batch(const std::vector<int>& active_slots,
+                          const std::vector<int32_t>& token_ids,
+                          std::vector<int32_t>& out_next_tokens,
+                          std::string* err) {
+    if (!impl_) return false;
+    return impl_->decode_batch(active_slots, token_ids, out_next_tokens, err);
+}
+
+PrefixCacheStats Engine::prefix_cache_stats() const {
+    return impl_ ? impl_->compute_prefix_cache_stats() : PrefixCacheStats{};
+}
+
+void Engine::reset_prefix_cache_stats() {
+    if (impl_) impl_->prefix_stats = PrefixCacheStats{};
 }
 
 OffloadStats Engine::offload_stats() const {

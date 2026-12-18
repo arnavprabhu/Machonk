@@ -110,6 +110,7 @@ struct Args {
     int decode_context = 4096;
     int chunk = 2048;
     int max_seq_len = 131072 + 4096;
+    int max_slots = 1;
     int prefill_logit_rows = 1;
     bool dump_logits = false;
     bool bench = false;
@@ -118,6 +119,7 @@ struct Args {
     bool test_prefix_cache = false;
     bool test_vision = false;
     bool bench_offload = false;
+    bool bench_cb = false;
     bool help = false;
     bool verbose = false;
     std::string offload_experts;
@@ -163,6 +165,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--seed") a.seed = (uint64_t)std::strtoull(need("--seed"), nullptr, 10);
         else if (k == "--chunk") a.chunk = std::atoi(need("--chunk"));
         else if (k == "--max-seq-len") a.max_seq_len = std::atoi(need("--max-seq-len"));
+        else if (k == "--max-slots") a.max_slots = std::atoi(need("--max-slots"));
         else if (k == "--dump-logits") a.dump_logits = true;
         else if (k == "--bench") a.bench = true;
         else if (k == "--profile") a.profile = true;
@@ -170,6 +173,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--test-prefix-cache") a.test_prefix_cache = true;
         else if (k == "--test-vision") a.test_vision = true;
         else if (k == "--bench-offload") a.bench_offload = true;
+        else if (k == "--bench-cb") { a.bench_cb = true; if (a.max_slots < 4) a.max_slots = 4; a.prefix_cache = true; }
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
         else if (k == "--offload-experts") a.offload_experts = need("--offload-experts");
@@ -314,6 +318,7 @@ bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
     EngineConfig ec;
     ec.max_prefill_chunk = args.chunk;
     ec.max_seq_len = args.max_seq_len;
+    ec.max_slots = args.max_slots;
     ec.max_mtp = 6;
     ec.kv_page_size = 64;
     ec.prefill_logit_rows = args.prefill_logit_rows;
@@ -889,6 +894,231 @@ int run_bench_offload(const Args& args) {
     return 0;
 }
 
+int run_bench_cb(const Args& args) {
+    TekkenTokenizer tok;
+    std::string err;
+    if (!tok.load(args.tokenizer_path, &err)) {
+        fprintf(stderr, "error loading tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    engine.setPrefixCacheEnabled(true);
+
+    const int eval_toks = (args.max_tokens > 0) ? args.max_tokens : 64;
+
+    // Build a realistic shared system+codebase prefix (~2048 tokens) + 4 distinct agent tasks
+    std::string shared_sys = "<s>[SYSTEM_PROMPT]You are an expert systems and GPU kernel engineering agent working on Machonk, a Metal 4 inference engine for Apple M5 Pro. Follow all coding standards, verify numerical invariants, and optimize memory bandwidth and residency carefully.\n";
+    while ((int)tok.encode(shared_sys).size() < 2048) {
+        shared_sys += "Module spec: 3-stream Wide Residual, 32 GDP linear attention blocks (H=24, dk=128, dv=64, R=3), 8 DSA sparse MQA blocks (H=16, head_dim=256, topk=2048), 28 Latent Shortcut MoE blocks (512 native MXFP4 experts, top-10 active, latent=768, inter=4096), shared 1M paged KV pool across 4 concurrent agent slots.\n";
+    }
+    std::vector<int32_t> prefix_ids = tok.encode(shared_sys);
+    prefix_ids.resize(2048);
+
+    const std::vector<std::string> agent_tasks = {
+        "\n[AGENT 1 TASK] Write a lock-free C++20 SPSC ring buffer with acquire/release memory ordering and cache-line padding:\n",
+        "\n[AGENT 2 TASK] Derive the exact roofline decode bandwidth formula for 4 concurrent MoE agents sharing dense trunk reads:\n",
+        "\n[AGENT 3 TASK] Implement a Metal 4 radix top-2048 selection kernel over ordered BF16 keys for 1M-token contexts:\n",
+        "\n[AGENT 4 TASK] Design a copy-on-write 64-token paged KV prefix cache with reference counting and LRU eviction:\n"
+    };
+    std::vector<std::vector<int32_t>> agent_prompts(4);
+    for (int a = 0; a < 4; ++a) {
+        agent_prompts[a] = prefix_ids;
+        auto tail = tok.encode(agent_tasks[(size_t)a]);
+        agent_prompts[a].insert(agent_prompts[a].end(), tail.begin(), tail.end());
+    }
+
+    // -----------------------------------------------------------------------
+    // 1) Exactness Gate: C=1 sequential vs C=4 continuous batching (16 tokens)
+    // -----------------------------------------------------------------------
+    const int eq_steps = 16;
+    std::vector<std::vector<int32_t>> ref_c1(4);
+    std::vector<std::vector<int32_t>> short_prompts(4);
+    const std::vector<std::string> short_texts = {
+        "Write a Python function is_prime(n) that checks primality efficiently:",
+        "Prove that there are infinitely many prime numbers:",
+        "Explain how Metal 4 neural accelerators accelerate INT8 matrix multiplication:",
+        "Compare B-trees and LSM-trees for NVMe SSD storage engines:"
+    };
+    for (int a = 0; a < 4; ++a) short_prompts[a] = tok.encode(short_texts[(size_t)a]);
+
+    for (int a = 0; a < 4; ++a) {
+        int s = engine.alloc_slot();
+        int32_t nxt = 0;
+        if (!engine.prefill_slot(s, short_prompts[a], &nxt, &err)) {
+            fprintf(stderr, "[bench-cb] C=1 prefill err: %s\n", err.c_str());
+            return 1;
+        }
+        ref_c1[a].push_back(nxt);
+        for (int t = 1; t < eq_steps; ++t) {
+            std::vector<int32_t> out;
+            if (!engine.decode_batch({s}, {nxt}, out, &err)) {
+                fprintf(stderr, "[bench-cb] C=1 decode err: %s\n", err.c_str());
+                return 1;
+            }
+            nxt = out[0];
+            ref_c1[a].push_back(nxt);
+        }
+        engine.free_slot(s);
+    }
+
+    // Now run all 4 simultaneously in C=4 continuous batching!
+    std::vector<int> c4_slots(4);
+    std::vector<int32_t> c4_cur(4);
+    std::vector<std::vector<int32_t>> got_c4(4);
+    for (int a = 0; a < 4; ++a) {
+        c4_slots[a] = engine.alloc_slot();
+        if (!engine.prefill_slot(c4_slots[a], short_prompts[a], &c4_cur[a], &err)) {
+            fprintf(stderr, "[bench-cb] C=4 prefill err: %s\n", err.c_str());
+            return 1;
+        }
+        got_c4[a].push_back(c4_cur[a]);
+    }
+    for (int t = 1; t < eq_steps; ++t) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch(c4_slots, c4_cur, out, &err)) {
+            fprintf(stderr, "[bench-cb] C=4 decode err: %s\n", err.c_str());
+            return 1;
+        }
+        for (int a = 0; a < 4; ++a) {
+            c4_cur[a] = out[a];
+            got_c4[a].push_back(out[a]);
+        }
+    }
+    for (int s : c4_slots) engine.free_slot(s);
+
+    int exact_matches = 0, exact_total = 4 * eq_steps;
+    for (int a = 0; a < 4; ++a) {
+        for (int t = 0; t < eq_steps; ++t) {
+            if (ref_c1[a][t] == got_c4[a][t]) exact_matches++;
+        }
+    }
+    printf("[bench-cb] C=4 vs C=1 exact greedy token match: %d/%d (%.2f%%) [%s]\n",
+           exact_matches, exact_total, 100.0 * exact_matches / exact_total,
+           exact_matches == exact_total ? "PASS" : "MISMATCH");
+
+    // -----------------------------------------------------------------------
+    // 2) Shared-Prefix 4-Agent Caching + C=1 / C=2 / C=4 Aggregate Decode
+    // -----------------------------------------------------------------------
+    engine.reset_prefix_cache_stats();
+    engine.reset_offload_stats();
+    std::vector<int> slots(4);
+    std::vector<int32_t> cur_toks(4);
+    double prefill_ms[4] = {0, 0, 0, 0};
+    for (int a = 0; a < 4; ++a) {
+        slots[a] = engine.alloc_slot();
+        double t0 = now_ms();
+        if (!engine.prefill_slot(slots[a], agent_prompts[a], &cur_toks[a], &err)) {
+            fprintf(stderr, "[bench-cb] agent %d prefill err: %s\n", a, err.c_str());
+            return 1;
+        }
+        prefill_ms[a] = now_ms() - t0;
+    }
+    PrefixCacheStats pcs = engine.prefix_cache_stats();
+    double prefix_hit_pct = pcs.total_prefill_tokens
+                                ? 100.0 * (double)pcs.prefix_hit_tokens / (double)pcs.total_prefill_tokens
+                                : 0.0;
+    printf("[bench-cb] 4-Agent Shared-Prefix Prefill (2048 shared + task): A0(cold)=%.1fms | "
+           "A1=%.1fms A2=%.1fms A3=%.1fms (%.2fx TTFT speedup) | prefix_hit=%.1f%% (%llu/%llu tok) | "
+           "shared_pages=%llu used_pages=%llu/%llu\n",
+           prefill_ms[0], prefill_ms[1], prefill_ms[2], prefill_ms[3],
+           prefill_ms[0] / std::max(0.01, (prefill_ms[1] + prefill_ms[2] + prefill_ms[3]) / 3.0),
+           prefix_hit_pct, (unsigned long long)pcs.prefix_hit_tokens,
+           (unsigned long long)pcs.total_prefill_tokens,
+           (unsigned long long)pcs.shared_phys_pages,
+           (unsigned long long)pcs.used_phys_pages,
+           (unsigned long long)pcs.total_phys_pages);
+
+    // Measure C=1, C=2, C=4 steady-state decode on the live 4 agents (ctx ~2100)!
+    auto bench_c = [&](int B, const char* label) -> double {
+        std::vector<int> sub_s(slots.begin(), slots.begin() + B);
+        std::vector<int32_t> sub_t(cur_toks.begin(), cur_toks.begin() + B);
+        // 4-step warmup
+        for (int w = 0; w < 4; ++w) {
+            std::vector<int32_t> out;
+            if (!engine.decode_batch(sub_s, sub_t, out, &err)) return -1.0;
+            sub_t = out;
+        }
+        engine.reset_offload_stats();
+        std::vector<double> step_ms;
+        step_ms.reserve((size_t)eval_toks);
+        double t0 = now_ms();
+        for (int step = 0; step < eval_toks; ++step) {
+            double ts = now_ms();
+            std::vector<int32_t> out;
+            if (!engine.decode_batch(sub_s, sub_t, out, &err)) return -1.0;
+            step_ms.push_back(now_ms() - ts);
+            sub_t = out;
+        }
+        double tot_ms = now_ms() - t0;
+        for (int i = 0; i < B; ++i) cur_toks[i] = sub_t[i];
+        std::sort(step_ms.begin(), step_ms.end());
+        double med_step = step_ms[step_ms.size() / 2];
+        double agg_tok_s = (double)(B * eval_toks) / (tot_ms / 1e3);
+        double med_agg = (double)B / (med_step / 1e3);
+        OffloadStats os = engine.offload_stats();
+        double exp_hit = os.total_lookups ? 100.0 * (double)os.cache_hits / (double)os.total_lookups : 100.0;
+        printf("[bench-cb] %s (B=%d, %d steps, ctx~%d): agg=%.2f tok/s (med=%.2f tok/s, %.2f tok/s/agent, %.2f ms/step) | "
+               "expert_hit=%.1f%% ssd=%.2fGB\n",
+               label, B, eval_toks, engine.slot_seq_len(sub_s[0]),
+               agg_tok_s, med_agg, agg_tok_s / (double)B, med_step, exp_hit, os.ssd_bytes_read / 1e9);
+        return agg_tok_s;
+    };
+
+    bench_c(1, "C=1");
+    bench_c(2, "C=2");
+    bench_c(4, "C=4");
+
+    // -----------------------------------------------------------------------
+    // 3) Dynamic Continuous Batching Simulation (staggered retirement & join)
+    // -----------------------------------------------------------------------
+    // Retire slot 0 & slot 1 mid-flight while slot 2 & 3 keep decoding, then join 2 new agents!
+    engine.free_slot(slots[0]);
+    engine.free_slot(slots[1]);
+    std::vector<int> active = {slots[2], slots[3]};
+    std::vector<int32_t> atoks = {cur_toks[2], cur_toks[3]};
+    double t_cb0 = now_ms();
+    int cb_emitted = 0;
+    for (int step = 0; step < 16; ++step) {
+        if (step == 4) {
+            int ns = engine.alloc_slot();
+            int32_t nt = 0;
+            if (!engine.prefill_slot(ns, agent_prompts[0], &nt, &err)) return 1;
+            active.push_back(ns);
+            atoks.push_back(nt);
+            cb_emitted += 1;
+        }
+        if (step == 8) {
+            int ns = engine.alloc_slot();
+            int32_t nt = 0;
+            if (!engine.prefill_slot(ns, agent_prompts[1], &nt, &err)) return 1;
+            active.push_back(ns);
+            atoks.push_back(nt);
+            cb_emitted += 1;
+        }
+        std::vector<int32_t> out;
+        if (!engine.decode_batch(active, atoks, out, &err)) return 1;
+        atoks = out;
+        cb_emitted += (int)active.size();
+    }
+    double cb_ms = now_ms() - t_cb0;
+    for (int s : active) engine.free_slot(s);
+
+    double gpu_gib = (double)[device currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0);
+    double kv_gib = (double)engine.kv_cache_bytes() / (1024.0 * 1024.0 * 1024.0);
+    double st_gib = (double)engine.state_bytes() / (1024.0 * 1024.0 * 1024.0);
+    PrefixCacheStats pcs2 = engine.prefix_cache_stats();
+    printf("[bench-cb] Dynamic Continuous Batching (retire+rejoin w/ prefix hit): %d tokens in %.1fms (%.2f agg tok/s) | "
+           "cached_pages=%llu | kv=%.2fGiB state=%.2fGiB gpu_alloc=%.2fGiB\n",
+           cb_emitted, cb_ms, (double)cb_emitted / (cb_ms / 1e3),
+           (unsigned long long)pcs2.cached_phys_pages, kv_gib, st_gib, gpu_gib);
+    fflush(stdout);
+    return (exact_matches == exact_total) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -907,6 +1137,7 @@ int main(int argc, char** argv) {
         if (args.test_prefix_cache) return run_test_prefix_cache(args);
         if (args.test_vision) return run_test_vision(args);
         if (args.bench_offload) return run_bench_offload(args);
+        if (args.bench_cb) return run_bench_cb(args);
         if (args.bench) return run_bench(args);
         if (args.profile) {
             MchkModel model; Engine engine;

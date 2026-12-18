@@ -101,6 +101,8 @@ private:
 struct EngineConfig {
     int max_prefill_chunk = 2048;
     int max_seq_len = 131072 + 4096;
+    int max_slots = 1;           // Concurrent agent slots (1..4) sharing the paged KV pool
+    int max_prefix_checkpoints = 16; // LRU GDP state checkpoints shared across all slots
     int max_mtp = 6;
     int kv_page_size = 64;
     int prefill_logit_rows = 1; // rows of tail logits computed after prefill (1..8)
@@ -122,6 +124,16 @@ struct OffloadStats {
     uint64_t cache_slots = 0;
     uint64_t cache_bytes = 0;
     double io_ms_total = 0.0;
+};
+
+struct PrefixCacheStats {
+    uint64_t prefix_hit_tokens = 0;
+    uint64_t total_prefill_tokens = 0;
+    uint64_t total_phys_pages = 0;
+    uint64_t used_phys_pages = 0;
+    uint64_t shared_phys_pages = 0;
+    uint64_t cached_phys_pages = 0;
+    uint64_t gdp_checkpoints = 0;
 };
 
 struct SampleConfig {
@@ -203,6 +215,20 @@ public:
     int last_seq_len() const;
     uint64_t kv_cache_bytes() const;
     uint64_t state_bytes() const;
+    // Multi-slot continuous batching API (up to cfg.max_slots concurrent agents
+    // sharing the paged 1M-token KV pool and zero-copy prefix cache).
+    int alloc_slot();
+    void free_slot(int slot);
+    int slot_seq_len(int slot) const;
+    bool prefill_slot(int slot, const std::vector<int32_t>& token_ids,
+                      int32_t* out_next_token = nullptr, std::string* err = nullptr);
+    bool decode_batch(const std::vector<int>& active_slots,
+                      const std::vector<int32_t>& token_ids,
+                      std::vector<int32_t>& out_next_tokens,
+                      std::string* err = nullptr);
+    PrefixCacheStats prefix_cache_stats() const;
+    void reset_prefix_cache_stats();
+
     OffloadStats offload_stats() const;
     void reset_offload_stats();
 #endif

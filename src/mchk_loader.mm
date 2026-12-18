@@ -29,7 +29,11 @@ uint64_t getPeakWiredGpuMemoryBytes(id<MTLDevice> device) {
     if (kr == KERN_SUCCESS) {
         phys_footprint = (uint64_t)vm_info.phys_footprint;
     }
-    return gpu_allocated + phys_footprint;
+    // On Apple Silicon unified memory, [device currentAllocatedSize] includes all
+    // MTLBuffers (both mmap NoCopy slabs and newBufferWithLength shared buffers),
+    // while phys_footprint also counts newBufferWithLength buffers (not read-only
+    // file mmap). Taking max avoids double-counting shared Metal buffers!
+    return gpu_allocated > phys_footprint ? gpu_allocated : phys_footprint;
 }
 
 MchkModel::~MchkModel() { unload(); }
