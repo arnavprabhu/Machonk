@@ -249,8 +249,6 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
                                 device float* slot_out [[buffer(6)]],
                                 uint2 tgid [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint kMaxInter = 4096u;
-    threadgroup half sm_inter[kMaxInter]; // 8 KB (half of previous 16 KB -> 2x occupancy!)
     threadgroup float sm_part[8 * 32];
     threadgroup float2 sm_lut2[64];
 
@@ -282,17 +280,9 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
         uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
         sm_lut2[tid] = float2(float(p.w2_lut[c0]), float(p.w2_lut[c1]));
     }
-    bool use_smem = (K <= kMaxInter);
-    uint64_t ibase = uint64_t(tok_slot) * K;
-    if (use_smem) {
-        uint K4 = K >> 2u;
-        device const half4* ip = reinterpret_cast<device const half4*>(inter + ibase);
-        for (uint i = tid; i < K4; i += 256u) {
-            *reinterpret_cast<threadgroup half4*>(sm_inter + i * 4u) = ip[i];
-        }
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    uint64_t ibase = uint64_t(tok_slot) * K;
     float slot_acc = 0.0f;
     if (valid_n) {
         MchkExpertEntry entry = table[uint32_t(eid)];
@@ -308,8 +298,8 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
                 uint words[4] = {wv.x, wv.y, wv.z, wv.w};
                 uint k0 = kt * 32u;
                 float d = 0.0f;
-                if (use_smem && k0 + 32u <= K) {
-                    threadgroup const half4* ap = reinterpret_cast<threadgroup const half4*>(sm_inter + k0);
+                if (k0 + 32u <= K) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(inter + ibase + k0);
                     #pragma clang loop unroll(full)
                     for (uint wi = 0u; wi < 4u; ++wi) {
                         uint wd = words[wi];
@@ -343,8 +333,8 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
                 uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
                 uint k0 = kt * 32u;
                 float d = 0.0f;
-                if (use_smem && k0 + 32u <= K) {
-                    threadgroup const half4* ap = reinterpret_cast<threadgroup const half4*>(sm_inter + k0);
+                if (k0 + 32u <= K) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(inter + ibase + k0);
                     #pragma clang loop unroll(full)
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[q];

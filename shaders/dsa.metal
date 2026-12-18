@@ -534,21 +534,21 @@ kernel void dsa_mqa_decode_combine(constant DsaAttnParams& p [[buffer(0)]],
 //   Stage 2 : dsa_indexer_radix_topk    (2-pass 11-bit parallel radix select, 0 heap!)
 // ============================================================================
 
-static inline uint mchk_float_to_ordered_u32(float f) {
+static inline uint16_t mchk_float_to_ordered_bf16(float f) {
     if (f == 0.0f) f = 0.0f; // canonicalize -0.0f -> +0.0f
     uint u = as_type<uint>(f);
     uint mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
-    return u ^ mask;
+    return uint16_t((u ^ mask) >> 16u);
 }
 
 // Stage 1a: M5 NAX FP16 32x64x128 Indexer Scores (n_heads <= 4, head_dim == 128)
-// Reads K[64, 128] ONCE into threadgroup memory for all 4 heads & all 32 queries!
+// Writes 16-bit ordered BF16 keys (2x less DRAM traffic at 32K/128K, full FP32 range!)
 // Grid: (ceil(total_len/64), ceil(T/32), 1), threads = 128 (execution_simdgroups<4>)
 kernel void dsa_indexer_scores_nax(constant DsaIndexerParams& p [[buffer(0)]],
                                    device const half* q_idx [[buffer(1)]],
                                    device const half* k_idx_cache [[buffer(2)]],
                                    device const float* w_proj [[buffer(3)]],
-                                   device uint32_t* scores [[buffer(4)]],
+                                   device uint16_t* scores [[buffer(4)]],
                                    uint2 tgid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     uint t0 = tgid.y * 32u;
@@ -637,7 +637,7 @@ kernel void dsa_indexer_scores_nax(constant DsaIndexerParams& p [[buffer(0)]],
             uint t = t0 + uint(idx[1]);
             uint j = j0 + uint(idx[0]);
             if (t < T && j <= p.seq_offset + t) {
-                scores[uint64_t(t) * uint64_t(total_len) + uint64_t(j)] = mchk_float_to_ordered_u32(tot[i]);
+                scores[uint64_t(t) * uint64_t(total_len) + uint64_t(j)] = mchk_float_to_ordered_bf16(tot[i]);
             }
         }
     }
@@ -649,7 +649,7 @@ kernel void dsa_indexer_scores_smallm(constant DsaIndexerParams& p [[buffer(0)]]
                                       device const half* q_idx [[buffer(1)]],
                                       device const half* k_idx_cache [[buffer(2)]],
                                       device const float* w_proj [[buffer(3)]],
-                                      device uint32_t* scores [[buffer(4)]],
+                                      device uint16_t* scores [[buffer(4)]],
                                       uint2 tgid [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
     uint t = tgid.y;
@@ -673,25 +673,22 @@ kernel void dsa_indexer_scores_smallm(constant DsaIndexerParams& p [[buffer(0)]]
         }
     }
     if (lane == 0u) {
-        scores[uint64_t(t) * uint64_t(p.total_len) + uint64_t(j)] = mchk_float_to_ordered_u32(total);
+        scores[uint64_t(t) * uint64_t(p.total_len) + uint64_t(j)] = mchk_float_to_ordered_bf16(total);
     }
 }
 
-// Helper: parallel descending prefix sum over 2048-bin histogram to find exact threshold bin!
-static inline uint radix_find_threshold_bin(threadgroup atomic_uint* sm_hist,
-                                            threadgroup uint* sm_wsum,
-                                            threadgroup uint& sm_found,
-                                            uint target,
-                                            uint tid) {
+// Helper: parallel descending prefix sum over 256-bin histogram (1 KB smem -> max occupancy!)
+static inline uint radix256_find_threshold_bin(threadgroup atomic_uint* sm_hist,
+                                               threadgroup uint* sm_wsum,
+                                               threadgroup uint& sm_found,
+                                               uint target,
+                                               uint tid) {
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
-    uint my_sum = 0u;
-    #pragma clang loop unroll(full)
-    for (uint k = 0u; k < 8u; ++k) {
-        my_sum += atomic_load_explicit(&sm_hist[2047u - (tid * 8u + k)], memory_order_relaxed);
-    }
-    uint w_excl = simd_prefix_exclusive_sum(my_sum);
-    if (lane == 31u) sm_wsum[warp] = w_excl + my_sum;
+    uint bin = 255u - tid;
+    uint c = atomic_load_explicit(&sm_hist[bin], memory_order_relaxed);
+    uint w_excl = simd_prefix_exclusive_sum(c);
+    if (lane == 31u) sm_wsum[warp] = w_excl + c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (warp == 0u) {
@@ -702,27 +699,17 @@ static inline uint radix_find_threshold_bin(threadgroup atomic_uint* sm_hist,
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint base = sm_wsum[warp] + w_excl;
-    if (base < target && base + my_sum >= target) {
-        uint acc = base;
-        for (uint k = 0u; k < 8u; ++k) {
-            uint bin = 2047u - (tid * 8u + k);
-            uint c = atomic_load_explicit(&sm_hist[bin], memory_order_relaxed);
-            if (acc + c >= target) {
-                sm_found = bin;
-                break;
-            }
-            acc += c;
-        }
+    if (base < target && base + c >= target) {
+        sm_found = bin;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return sm_found;
 }
 
-// Stage 2: 100% Parallel 2-Pass 11-bit Radix Top-K Selection (22-bit IEEE-754 resolution!)
-// ZERO serial thread-0 heap, ZERO 2048 bitonic sort!
+// Stage 2: 100% Parallel 2-Pass 8-bit Radix Top-K on Ordered BF16 (1 KB smem, 2x less BW!)
 // Grid: (T, 1, 1), threads = 256
 kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
-                                   device const uint32_t* scores [[buffer(1)]],
+                                   device const uint16_t* scores [[buffer(1)]],
                                    device int32_t* topk_indices [[buffer(2)]],
                                    uint t [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
@@ -738,43 +725,38 @@ kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
         return;
     }
 
-    threadgroup atomic_uint sm_hist[2048];
+    threadgroup atomic_uint sm_hist[256];
     threadgroup atomic_uint sm_out_cnt;
     threadgroup uint sm_wsum[8];
     threadgroup uint sm_found;
 
     uint64_t row = uint64_t(t) * uint64_t(p.total_len);
 
-    // Pass 1: top 11 bits (key >> 21)
-    for (uint i = tid; i < 2048u; i += 256u) {
-        atomic_store_explicit(&sm_hist[i], 0u, memory_order_relaxed);
-    }
+    // Pass 1: top 8 bits (key >> 8)
+    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
     if (tid == 0u) atomic_store_explicit(&sm_out_cnt, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint j = tid; j < count; j += 256u) {
-        uint h1 = scores[row + uint64_t(j)] >> 21u;
+        uint h1 = uint(scores[row + uint64_t(j)]) >> 8u;
         atomic_fetch_add_explicit(&sm_hist[h1], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint b1 = radix_find_threshold_bin(sm_hist, sm_wsum, sm_found, topk, tid);
+    uint b1 = radix256_find_threshold_bin(sm_hist, sm_wsum, sm_found, topk, tid);
 
-    // Pass 2: emit strictly > b1 and histogram next 11 bits for == b1
-    for (uint i = tid; i < 2048u; i += 256u) {
-        atomic_store_explicit(&sm_hist[i], 0u, memory_order_relaxed);
-    }
+    // Pass 2: emit strictly > b1 and histogram low 8 bits for == b1
+    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint j = tid; j < count; j += 256u) {
-        uint k = scores[row + uint64_t(j)];
-        uint h1 = k >> 21u;
+        uint k = uint(scores[row + uint64_t(j)]);
+        uint h1 = k >> 8u;
         if (h1 > b1) {
             uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
             if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
         } else if (h1 == b1) {
-            uint h2 = (k >> 10u) & 2047u;
-            atomic_fetch_add_explicit(&sm_hist[h2], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sm_hist[k & 255u], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -783,12 +765,12 @@ kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
     if (emitted >= topk) return;
     uint rem = topk - emitted;
 
-    uint b2 = radix_find_threshold_bin(sm_hist, sm_wsum, sm_found, rem, tid);
+    uint b2 = radix256_find_threshold_bin(sm_hist, sm_wsum, sm_found, rem, tid);
 
     // Pass 3a: emit h1 == b1 && h2 > b2
     for (uint j = tid; j < count; j += 256u) {
-        uint k = scores[row + uint64_t(j)];
-        if ((k >> 21u) == b1 && ((k >> 10u) & 2047u) > b2) {
+        uint k = uint(scores[row + uint64_t(j)]);
+        if ((k >> 8u) == b1 && (k & 255u) > b2) {
             uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
             if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
         }
@@ -798,8 +780,8 @@ kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
     // Pass 3b: tie-fill h1 == b1 && h2 == b2 up to topk
     if (atomic_load_explicit(&sm_out_cnt, memory_order_relaxed) < topk) {
         for (uint j = tid; j < count; j += 256u) {
-            uint k = scores[row + uint64_t(j)];
-            if ((k >> 21u) == b1 && ((k >> 10u) & 2047u) == b2) {
+            uint k = uint(scores[row + uint64_t(j)]);
+            if ((k >> 8u) == b1 && (k & 255u) == b2) {
                 uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
                 if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
             }
@@ -808,19 +790,19 @@ kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
 }
 
 // ============================================================================
-// PAGED INT8 KV CACHE (Per-Block-32 FP16 Scales, D == 256 MQA, 64 tok/page)
-//   Halves KV memory (1.56 GB -> 0.87 GB @ 128K) & halves long-ctx KV reads!
+// PAGED INT8 KV CACHE (Per-Block-32 FP32 Scales, D == 256 MQA, 64 tok/page)
+//   FP32 scales eliminate FP16 subnormal underflow while keeping ~2x memory win!
 // ============================================================================
 
-// Quantize and write K/V [T, 256] into paged INT8 KV cache + [max_seq, 8] half scales.
+// Quantize and write K/V [T, 256] into paged INT8 KV cache + [max_seq, 8] fp32 scales.
 // Grid: (T, 1, 1), threads = 256 (8 warps = 8 blocks of 32 dims, ZERO barriers!)
 kernel void dsa_kv_write_i8(constant DsaAttnParams& p [[buffer(0)]],
                             device const half* k_in [[buffer(1)]],
                             device const half* v_in [[buffer(2)]],
                             device int8_t* k_cache [[buffer(3)]],
                             device int8_t* v_cache [[buffer(4)]],
-                            device half* k_scales [[buffer(5)]],
-                            device half* v_scales [[buffer(6)]],
+                            device float* k_scales [[buffer(5)]],
+                            device float* v_scales [[buffer(6)]],
                             uint t [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
     if (t >= p.T) return;
@@ -841,14 +823,14 @@ kernel void dsa_kv_write_i8(constant DsaAttnParams& p [[buffer(0)]],
     float ksc = (kamax > 0.0f) ? (kamax / 127.0f) : 0.0f;
     float kinv = (kamax > 0.0f) ? (127.0f / kamax) : 0.0f;
     k_cache[cache_idx] = int8_t(clamp(int(rint(kv * kinv)), -127, 127));
-    if (lane == 0u) k_scales[sc_idx] = half(ksc);
+    if (lane == 0u) k_scales[sc_idx] = ksc;
 
     float vv = float(v_in[uint64_t(t) * stride + uint64_t(d)]);
     float vamax = simd_max(abs(vv));
     float vsc = (vamax > 0.0f) ? (vamax / 127.0f) : 0.0f;
     float vinv = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
     v_cache[cache_idx] = int8_t(clamp(int(rint(vv * vinv)), -127, 127));
-    if (lane == 0u) v_scales[sc_idx] = half(vsc);
+    if (lane == 0u) v_scales[sc_idx] = vsc;
 }
 
 // Warp-per-head ZERO-BARRIER INT8-KV sparse/full causal NoPE MQA attention (D == 256)
@@ -857,8 +839,8 @@ kernel void dsa_sparse_mqa_fwd_i8(constant DsaAttnParams& p [[buffer(0)]],
                                   device const half* q [[buffer(1)]],
                                   device const int8_t* k_cache [[buffer(2)]],
                                   device const int8_t* v_cache [[buffer(3)]],
-                                  device const half* k_scales [[buffer(4)]],
-                                  device const half* v_scales [[buffer(5)]],
+                                  device const float* k_scales [[buffer(4)]],
+                                  device const float* v_scales [[buffer(5)]],
                                   device const int32_t* topk_indices [[buffer(6)]],
                                   device half* out [[buffer(7)]],
                                   uint2 tgid [[threadgroup_position_in_grid]],
@@ -939,8 +921,8 @@ kernel void dsa_mqa_decode_splitk_i8(constant DsaAttnParams& p [[buffer(0)]],
                                      device const half* q [[buffer(1)]],
                                      device const int8_t* k_cache [[buffer(2)]],
                                      device const int8_t* v_cache [[buffer(3)]],
-                                     device const half* k_scales [[buffer(4)]],
-                                     device const half* v_scales [[buffer(5)]],
+                                     device const float* k_scales [[buffer(4)]],
+                                     device const float* v_scales [[buffer(5)]],
                                      device const int32_t* topk_indices [[buffer(6)]],
                                      device float* out_part [[buffer(7)]],
                                      device float* m_part [[buffer(8)]],
@@ -1049,8 +1031,8 @@ kernel void dsa_sparse_mqa_nax_i8(constant DsaAttnParams& p [[buffer(0)]],
                                   device const half* q [[buffer(1)]],
                                   device const int8_t* k_cache [[buffer(2)]],
                                   device const int8_t* v_cache [[buffer(3)]],
-                                  device const half* k_scales [[buffer(4)]],
-                                  device const half* v_scales [[buffer(5)]],
+                                  device const float* k_scales [[buffer(4)]],
+                                  device const float* v_scales [[buffer(5)]],
                                   device const int32_t* topk_indices [[buffer(6)]],
                                   device half* out [[buffer(7)]],
                                   uint t [[threadgroup_position_in_grid]],
@@ -1137,9 +1119,9 @@ kernel void dsa_sparse_mqa_nax_i8(constant DsaAttnParams& p [[buffer(0)]],
             if (j >= 0) {
                 uint64_t jbase = uint64_t(uint32_t(j)) * 256ull + d_off;
                 uint2 kw = *reinterpret_cast<device const uint2*>(k_cache + jbase);
-                half ksc = k_scales[uint64_t(uint32_t(j)) * 8ull + blk];
-                dst[0] = half4(as_type<char4>(kw.x)) * ksc;
-                dst[1] = half4(as_type<char4>(kw.y)) * ksc;
+                float ksc = k_scales[uint64_t(uint32_t(j)) * 8ull + blk];
+                dst[0] = half4(float4(as_type<char4>(kw.x)) * ksc);
+                dst[1] = half4(float4(as_type<char4>(kw.y)) * ksc);
             } else {
                 dst[0] = half4(0.0h);
                 dst[1] = half4(0.0h);
@@ -1190,9 +1172,9 @@ kernel void dsa_sparse_mqa_nax_i8(constant DsaAttnParams& p [[buffer(0)]],
             if (j >= 0) {
                 uint64_t jbase = uint64_t(uint32_t(j)) * 256ull + d_off;
                 uint2 vw = *reinterpret_cast<device const uint2*>(v_cache + jbase);
-                half vsc = v_scales[uint64_t(uint32_t(j)) * 8ull + blk];
-                dst[0] = half4(as_type<char4>(vw.x)) * vsc;
-                dst[1] = half4(as_type<char4>(vw.y)) * vsc;
+                float vsc = v_scales[uint64_t(uint32_t(j)) * 8ull + blk];
+                dst[0] = half4(float4(as_type<char4>(vw.x)) * vsc);
+                dst[1] = half4(float4(as_type<char4>(vw.y)) * vsc);
             } else {
                 dst[0] = half4(0.0h);
                 dst[1] = half4(0.0h);

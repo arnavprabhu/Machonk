@@ -1933,8 +1933,8 @@ struct Engine::Impl {
         alloc(b_dsa_w_idx, "dsa_w_idx", (size_t)C * dsa_Hidx * f32);
         alloc(b_dsa_attn_out, "dsa_attn_out", (size_t)C * dsa_H * dsa_d * half);
         alloc(b_dsa_topk, "dsa_topk", (size_t)C * dsa_topk * 4);
-        dsa_idx_scores_cap = std::max<size_t>((size_t)8 * 1024 * 1024, (size_t)cfg.max_seq_len);
-        alloc(b_dsa_idx_scores, "dsa_idx_scores", dsa_idx_scores_cap * 4);
+        dsa_idx_scores_cap = std::max<size_t>((size_t)16 * 1024 * 1024, (size_t)cfg.max_seq_len);
+        alloc(b_dsa_idx_scores, "dsa_idx_scores", dsa_idx_scores_cap * 2);
         alloc(b_dsa_split_out, "dsa_split_out", (size_t)8 * dsa_H * 16 * dsa_d * f32);
         alloc(b_dsa_split_m, "dsa_split_m", (size_t)8 * dsa_H * 16 * f32);
         alloc(b_dsa_split_l, "dsa_split_l", (size_t)8 * dsa_H * 16 * f32);
@@ -2020,8 +2020,8 @@ struct Engine::Impl {
                 if (use_int8_kv) {
                     ds.k_cache = new_buf("dsa.k_cache_i8", (size_t)MAX_SEQ * dsa_d);
                     ds.v_cache = new_buf("dsa.v_cache_i8", (size_t)MAX_SEQ * dsa_d);
-                    ds.k_scales = new_buf("dsa.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
-                    ds.v_scales = new_buf("dsa.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                    ds.k_scales = new_buf("dsa.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * f32);
+                    ds.v_scales = new_buf("dsa.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * f32);
                     kv_cache_bytes += ds.k_scales.length + ds.v_scales.length;
                 } else {
                     ds.k_cache = new_buf("dsa.k_cache", (size_t)MAX_SEQ * dsa_d * half);
@@ -2040,8 +2040,8 @@ struct Engine::Impl {
             if (use_int8_kv) {
                 ds.k_cache = new_buf("mtp.k_cache_i8", (size_t)MAX_SEQ * dsa_d);
                 ds.v_cache = new_buf("mtp.v_cache_i8", (size_t)MAX_SEQ * dsa_d);
-                ds.k_scales = new_buf("mtp.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
-                ds.v_scales = new_buf("mtp.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                ds.k_scales = new_buf("mtp.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * f32);
+                ds.v_scales = new_buf("mtp.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * f32);
                 kv_cache_bytes += ds.k_scales.length + ds.v_scales.length;
             } else {
                 ds.k_cache = new_buf("mtp.k_cache", (size_t)MAX_SEQ * dsa_d * half);
