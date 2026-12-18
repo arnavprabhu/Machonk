@@ -318,8 +318,14 @@ struct Engine::Impl {
     id<MTLBuffer> b_dsa_w_idx = nil;
     id<MTLBuffer> b_dsa_attn_out = nil;
     id<MTLBuffer> b_dsa_topk = nil;
+    id<MTLBuffer> b_dsa_split_out = nil;
+    id<MTLBuffer> b_dsa_split_m = nil;
+    id<MTLBuffer> b_dsa_split_l = nil;
     id<MTLBuffer> b_k_tmp = nil;
     id<MTLBuffer> b_v_tmp = nil;
+    id<MTLBuffer> b_lin_act_i8 = nil;
+    id<MTLBuffer> b_lin_act_sc = nil;
+    size_t lin_act_cap = 0;
 
     id<MTLBuffer> b_dense_inter = nil;
     id<MTLBuffer> b_shared_inter = nil;
@@ -773,18 +779,22 @@ struct Engine::Impl {
         const char* gemv_name = nullptr;
         const char* smallm_name = nullptr;
         const char* gemm_name = nullptr;
+        const char* preq_name = nullptr;
         if (w.dtype == MCHK_INT8_BLK32) {
             gemv_name = "linear_int8_blk32_gemv";
             smallm_name = "linear_int8_blk32_gemv_smallm";
             gemm_name = "linear_int8_blk32_gemm_nax";
+            preq_name = "linear_int8_blk32_gemm_nax_preq";
         } else if (w.dtype == MCHK_MXFP4) {
             gemv_name = "linear_mxfp4_gemv";
             smallm_name = "linear_mxfp4_gemv_smallm";
             gemm_name = "linear_mxfp4_gemm_nax";
+            preq_name = "linear_mxfp4_gemm_nax_preq";
         } else if (w.dtype == MCHK_MXFP3) {
             gemv_name = "linear_mxfp3_gemv";
             smallm_name = "linear_mxfp3_gemv_smallm";
             gemm_name = "linear_mxfp3_gemm_nax";
+            preq_name = "linear_mxfp3_gemm_nax_preq";
         } else {
             fprintf(stderr, "[engine] FATAL: unsupported linear weight dtype %u (%s)\n", w.dtype,
                     w.d->name);
@@ -808,6 +818,27 @@ struct Engine::Impl {
             bind(e, wbuf, (NSUInteger)w.scale_off, 3);
             bind(e, out, o_bytes, 4);
             dispatch(e, ceil_div(w.N, 32), 1, 1, 256);
+        } else if ((size_t)M * (size_t)K <= lin_act_cap) {
+            set_pipe(ctx, "quantize_act_int8_blk32_f32");
+            e = ctx.compute();
+            GemmParams qp{};
+            qp.M = M;
+            qp.K = K;
+            set_params(e, qp);
+            bind(e, A, a_bytes, 1);
+            bind(e, b_lin_act_i8, 0, 2);
+            bind(e, b_lin_act_sc, 0, 3);
+            dispatch(e, ceil_div(M * ceil_div(K, 32), 4), 1, 1, 128);
+
+            set_pipe(ctx, preq_name);
+            e = ctx.compute();
+            set_params(e, p);
+            bind(e, b_lin_act_i8, 0, 1);
+            bind(e, b_lin_act_sc, 0, 2);
+            bind(e, wbuf, (NSUInteger)w.data_off, 3);
+            bind(e, wbuf, (NSUInteger)w.scale_off, 4);
+            bind(e, out, o_bytes, 5);
+            dispatch(e, ceil_div(w.N, 128), ceil_div(M, 32), 1, 128);
         } else {
             set_pipe(ctx, gemm_name);
             e = ctx.compute();
@@ -892,7 +923,7 @@ struct Engine::Impl {
             bind(e, st.ssm_state, 0, 5);
             bind(e, b_gdp_y, 0, 6);
             bind(e, st.ssm_snap, 0, 7);
-            dispatch(e, gdp_H, 1, 1, 128);
+            dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
         }
         {
             set_pipe(ctx, "gdp_gated_rms_norm");
@@ -990,8 +1021,6 @@ struct Engine::Impl {
             dispatch(e, T, 1, 1, 256);
         }
         {
-            set_pipe(ctx, "dsa_sparse_mqa_fwd");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
             DsaAttnParams p{};
             p.T = T;
             p.seq_offset = (uint32_t)seq_offset;
@@ -1003,14 +1032,40 @@ struct Engine::Impl {
             p.use_sparse = use_sparse ? 1u : 0u;
             p.scale = scale;
             p.pad0 = dsa_wqkv_dim;
-            set_params(e, p);
-            bind(e, b_dsa_qkv, 0, 1);
-            bind(e, ds.k_cache, 0, 2);
-            bind(e, ds.v_cache, 0, 3);
-            bind(e, b_dsa_topk, 0, 4);
-            bind(e, b_dsa_attn_out, 0, 5);
-            [e dispatchThreadgroups:MTLSizeMake(dsa_H, T, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (T <= 8 && total_len >= 128 && dsa_d == 256) {
+                const uint32_t NS = 16;
+                p.pad1 = NS;
+                set_pipe(ctx, "dsa_mqa_decode_splitk");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                bind(e, b_dsa_split_out, 0, 5);
+                bind(e, b_dsa_split_m, 0, 6);
+                bind(e, b_dsa_split_l, 0, 7);
+                dispatch(e, dsa_H, NS, T, 32);
+
+                set_pipe(ctx, "dsa_mqa_decode_combine");
+                e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_split_out, 0, 1);
+                bind(e, b_dsa_split_m, 0, 2);
+                bind(e, b_dsa_split_l, 0, 3);
+                bind(e, b_dsa_attn_out, 0, 4);
+                dispatch(e, dsa_H, T, 1, 32);
+            } else {
+                set_pipe(ctx, "dsa_sparse_mqa_fwd");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                bind(e, b_dsa_attn_out, 0, 5);
+                dispatch(e, ceil_div(dsa_H, 4), T, 1, 128);
+            }
         }
         WRef wo = make_wref(dw.wo);
         enc_linear(ctx, b_dsa_attn_out, 0, T, dsa_H * dsa_d, wo, mixer_out, 0, false);
@@ -1569,11 +1624,15 @@ struct Engine::Impl {
             "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
             "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32", "linear_f16_gemv", "linear_f16_gemv_smallm",
             "linear_f16_gemm", "linear_int8_blk32_gemv", "linear_int8_blk32_gemv_smallm",
-            "linear_int8_blk32_gemm_nax", "linear_mxfp4_gemv", "linear_mxfp4_gemv_smallm",
-            "linear_mxfp4_gemm_nax", "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
-            "linear_mxfp3_gemm_nax", "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
+            "linear_int8_blk32_gemm_nax", "linear_int8_blk32_gemm_nax_preq",
+            "linear_mxfp4_gemv", "linear_mxfp4_gemv_smallm",
+            "linear_mxfp4_gemm_nax", "linear_mxfp4_gemm_nax_preq",
+            "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
+            "linear_mxfp3_gemm_nax", "linear_mxfp3_gemm_nax_preq",
+            "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
             "gdp_recurrent_update", "gdp_gated_rms_norm", "dsa_kv_write_f16",
             "dsa_indexer_k_norm_write", "dsa_indexer_topk", "dsa_sparse_mqa_fwd",
+            "dsa_mqa_decode_splitk", "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
             "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
             "moe_grouped_w2_simt", "moe_grouped_w2_nax", "moe_experts_w2_reduce"
@@ -1630,8 +1689,15 @@ struct Engine::Impl {
         alloc(b_dsa_w_idx, "dsa_w_idx", (size_t)C * dsa_Hidx * f32);
         alloc(b_dsa_attn_out, "dsa_attn_out", (size_t)C * dsa_H * dsa_d * half);
         alloc(b_dsa_topk, "dsa_topk", (size_t)C * dsa_topk * 4);
+        alloc(b_dsa_split_out, "dsa_split_out", (size_t)8 * dsa_H * 16 * dsa_d * f32);
+        alloc(b_dsa_split_m, "dsa_split_m", (size_t)8 * dsa_H * 16 * f32);
+        alloc(b_dsa_split_l, "dsa_split_l", (size_t)8 * dsa_H * 16 * f32);
         alloc(b_k_tmp, "k_tmp", (size_t)C * dsa_d * half);
         alloc(b_v_tmp, "v_tmp", (size_t)C * dsa_d * half);
+        uint32_t max_lin_k = std::max({D, mc.dense_hidden_dim, gdp_conv_dim, dsa_H * dsa_d, moe_inter});
+        lin_act_cap = (size_t)C * (size_t)max_lin_k;
+        alloc(b_lin_act_i8, "lin_act_i8", lin_act_cap);
+        alloc(b_lin_act_sc, "lin_act_sc", (size_t)C * ceil_div(max_lin_k, 32) * f32);
 
         alloc(b_dense_inter, "dense_inter", (size_t)C * mc.dense_hidden_dim * half);
         alloc(b_shared_inter, "shared_inter", (size_t)C * moe_inter * half);
@@ -2310,7 +2376,7 @@ struct Engine::Impl {
                         bind_desc(e, bw.gdp_A_log, 3); bind_desc(e, bw.gdp_dt_bias, 4);
                         bind(e, st.ssm_state, 0, 5); bind(e, b_gdp_y, 0, 6);
                         bind(e, st.ssm_snap, 0, 7);
-                        dispatch(e, gdp_H, 1, 1, 128);
+                        dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
 
                         set_pipe(ctx, "gdp_gated_rms_norm");
                         e = ctx.compute();

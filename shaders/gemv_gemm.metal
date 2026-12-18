@@ -955,6 +955,350 @@ kernel void linear_mxfp3_gemm_nax(constant GemmParams& p [[buffer(0)]],
 }
 
 // ============================================================================
+// 5b. Pre-quantized Double-Buffered NAX 32x128x32 INT8xINT8 GEMMs (M > 8)
+//   - A is pre-quantized ONCE via quantize_act_int8_blk32_f32
+//   - 1 warp = 1 exact 32-row .mchk tile (1 thread = 1 full 32-weight row!)
+//   - Double-buffered smA/smB -> ONLY 1 threadgroup_barrier per K-tile!
+//   Grid: (ceil(N/128), ceil(M/32), 1), threads = 128
+// ============================================================================
+
+kernel void linear_int8_blk32_gemm_nax_preq(constant GemmParams& p [[buffer(0)]],
+                                            device const int8_t* A_i8 [[buffer(1)]],
+                                            device const float* A_sc [[buffer(2)]],
+                                            device const int8_t* W_data [[buffer(3)]],
+                                            device const half* W_scales [[buffer(4)]],
+                                            device void* out [[buffer(5)]],
+                                            uint2 tgid [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int8_t smA[2][32 * 32];
+    threadgroup int8_t smB[2][128 * 32];
+    threadgroup float sA[2][32];
+    threadgroup float sB[2][128];
+
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA0(smA[0], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA1(smA[1], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB0(smB[0], extents<int32_t, 32, 128>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB1(smB[1], extents<int32_t, 32, 128>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+    uint M = p.M, N = p.N, K = p.K;
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 128u;
+    uint Ktiles = (K + 31u) / 32u;
+
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
+
+    uint lm = tid >> 2u;
+    uint kc = (tid & 3u) * 8u;
+    uint gm_load = m0 + lm;
+    uint gn_load = n0 + tid;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n_tile = (n0 >> 5u) + warp;
+
+    for (uint kt = 0u; kt < Ktiles; ++kt) {
+        uint buf = kt & 1u;
+        uint k0 = kt * 32u;
+        if (gm_load < M && k0 + kc + 8u <= K) {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
+                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else if (gm_load < M) {
+            for (uint c = 0u; c < 8u; ++c) {
+                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
+            }
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
+            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
+        }
+
+        if (gn_load < N) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            device const uint4* src = reinterpret_cast<device const uint4*>(
+                reinterpret_cast<device const uint8_t*>(W_data) + tile_idx * 1024ull + uint64_t(lane) * 32ull);
+            threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(smB[buf] + tid * 32u);
+            dst[0] = src[0];
+            dst[1] = src[1];
+            sB[buf][tid] = float(W_scales[tile_idx * 32ull + uint64_t(lane)]);
+        } else {
+            threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(smB[buf] + tid * 32u);
+            dst[0] = uint4(0u);
+            dst[1] = uint4(0u);
+            sB[buf][tid] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (buf == 0u) op.run(tA0, tB0, cT);
+        else           op.run(tA1, tB1, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                acc[i] = fma(float(cT[i]), sA[buf][uint(idx[1])] * sB[buf][uint(idx[0])], acc[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < M && gn < N) {
+                store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
+            }
+        }
+    }
+}
+
+kernel void linear_mxfp4_gemm_nax_preq(constant GemmParams& p [[buffer(0)]],
+                                       device const int8_t* A_i8 [[buffer(1)]],
+                                       device const float* A_sc [[buffer(2)]],
+                                       device const uint8_t* W_data [[buffer(3)]],
+                                       device const uint8_t* W_scales [[buffer(4)]],
+                                       device void* out [[buffer(5)]],
+                                       uint2 tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int8_t smA[2][32 * 32];
+    threadgroup int8_t smB[2][128 * 32];
+    threadgroup float sA[2][32];
+    threadgroup float sB[2][128];
+
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA0(smA[0], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA1(smA[1], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB0(smB[0], extents<int32_t, 32, 128>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB1(smB[1], extents<int32_t, 32, 128>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+    uint M = p.M, N = p.N, K = p.K;
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 128u;
+    uint Ktiles = (K + 31u) / 32u;
+
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
+
+    uint lm = tid >> 2u;
+    uint kc = (tid & 3u) * 8u;
+    uint gm_load = m0 + lm;
+    uint gn_load = n0 + tid;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n_tile = (n0 >> 5u) + warp;
+
+    for (uint kt = 0u; kt < Ktiles; ++kt) {
+        uint buf = kt & 1u;
+        uint k0 = kt * 32u;
+        if (gm_load < M && k0 + kc + 8u <= K) {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
+                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else if (gm_load < M) {
+            for (uint c = 0u; c < 8u; ++c) {
+                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
+            }
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
+            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
+        }
+
+        threadgroup char4* dst4 = reinterpret_cast<threadgroup char4*>(smB[buf] + tid * 32u);
+        if (gn_load < N) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            uint4 wv = *reinterpret_cast<device const uint4*>(
+                W_data + tile_idx * 512ull + uint64_t(lane) * 16ull);
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+            #pragma clang loop unroll(full)
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                uint wd = words[wi];
+                dst4[wi * 2u + 0u] = char4(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >>  4u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >>  8u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]);
+                dst4[wi * 2u + 1u] = char4(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >> 20u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >> 24u) & 15u],
+                                           MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]);
+            }
+            sB[buf][tid] = 0.5f * mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) dst4[j] = char4(0);
+            sB[buf][tid] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (buf == 0u) op.run(tA0, tB0, cT);
+        else           op.run(tA1, tB1, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                acc[i] = fma(float(cT[i]), sA[buf][uint(idx[1])] * sB[buf][uint(idx[0])], acc[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < M && gn < N) {
+                store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
+            }
+        }
+    }
+}
+
+kernel void linear_mxfp3_gemm_nax_preq(constant GemmParams& p [[buffer(0)]],
+                                       device const int8_t* A_i8 [[buffer(1)]],
+                                       device const float* A_sc [[buffer(2)]],
+                                       device const uint8_t* W_data [[buffer(3)]],
+                                       device const uint8_t* W_scales [[buffer(4)]],
+                                       device void* out [[buffer(5)]],
+                                       uint2 tgid [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int8_t smA[2][32 * 32];
+    threadgroup int8_t smB[2][128 * 32];
+    threadgroup float sA[2][32];
+    threadgroup float sB[2][128];
+
+    int8_t lut_local[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) lut_local[i] = p.lut[i];
+
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA0(smA[0], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA1(smA[1], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB0(smB[0], extents<int32_t, 32, 128>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB1(smB[1], extents<int32_t, 32, 128>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+    uint M = p.M, N = p.N, K = p.K;
+    uint m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 128u;
+    uint Ktiles = (K + 31u) / 32u;
+
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
+
+    uint lm = tid >> 2u;
+    uint kc = (tid & 3u) * 8u;
+    uint gm_load = m0 + lm;
+    uint gn_load = n0 + tid;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n_tile = (n0 >> 5u) + warp;
+
+    for (uint kt = 0u; kt < Ktiles; ++kt) {
+        uint buf = kt & 1u;
+        uint k0 = kt * 32u;
+        if (gm_load < M && k0 + kc + 8u <= K) {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
+                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else if (gm_load < M) {
+            for (uint c = 0u; c < 8u; ++c) {
+                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
+            }
+            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
+            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
+        }
+
+        threadgroup char4* dst4 = reinterpret_cast<threadgroup char4*>(smB[buf] + tid * 32u);
+        if (gn_load < N) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            device const uint8_t* tile = W_data + tile_idx * 384ull;
+            uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+            uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                uint kk = q * 4u;
+                dst4[q] = char4(
+                    lut_local[(((hi >> (kk + 0u)) & 1u) << 2u) | ((lo.x >> ((kk + 0u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (kk + 1u)) & 1u) << 2u) | ((lo.x >> ((kk + 1u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (kk + 2u)) & 1u) << 2u) | ((lo.x >> ((kk + 2u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (kk + 3u)) & 1u) << 2u) | ((lo.x >> ((kk + 3u) * 2u)) & 3u)]
+                );
+            }
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                uint kk = q * 4u;
+                uint hk = 16u + kk;
+                dst4[4u + q] = char4(
+                    lut_local[(((hi >> (hk + 0u)) & 1u) << 2u) | ((lo.y >> ((kk + 0u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (hk + 1u)) & 1u) << 2u) | ((lo.y >> ((kk + 1u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (hk + 2u)) & 1u) << 2u) | ((lo.y >> ((kk + 2u) * 2u)) & 3u)],
+                    lut_local[(((hi >> (hk + 3u)) & 1u) << 2u) | ((lo.y >> ((kk + 3u) * 2u)) & 3u)]
+                );
+            }
+            sB[buf][tid] = p.lut_scale * mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 8u; ++j) dst4[j] = char4(0);
+            sB[buf][tid] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (buf == 0u) op.run(tA0, tB0, cT);
+        else           op.run(tA1, tB1, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                acc[i] = fma(float(cT[i]), sA[buf][uint(idx[1])] * sB[buf][uint(idx[0])], acc[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (gm < M && gn < N) {
+                store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // 6. Exact FP32 LM Head from MCHK_INT8_BLK32 output.weight
 //    - lm_head_int8_blk32_f32: fast low-smem (1 KB!) GEMV/small-M for M = 1..8
 //      Grid: (ceil(N/128), 1, 1), threads = 128

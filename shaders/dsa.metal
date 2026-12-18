@@ -264,7 +264,9 @@ kernel void dsa_indexer_topk(constant DsaIndexerParams& p [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// Sparse / full causal NoPE MQA attention (online softmax in FP32)
+// Warp-per-head ZERO-BARRIER sparse/full causal NoPE MQA attention (FP32 online softmax)
+// Grid: (ceil(num_heads/4), T, 1), threads = 128 (4 warps = 4 heads/TG)
+// Supports any head_dim <= 256 (fast half4 path for D == 256).
 // ---------------------------------------------------------------------------
 kernel void dsa_sparse_mqa_fwd(constant DsaAttnParams& p [[buffer(0)]],
                                device const half* q [[buffer(1)]],
@@ -274,8 +276,9 @@ kernel void dsa_sparse_mqa_fwd(constant DsaAttnParams& p [[buffer(0)]],
                                device half* out [[buffer(5)]],
                                uint2 tgid [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sm_red[2][4];
-    uint head = tgid.x;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint head = tgid.x * 4u + warp;
     uint t = tgid.y;
     if (head >= p.num_heads || t >= p.T) return;
 
@@ -284,60 +287,242 @@ kernel void dsa_sparse_mqa_fwd(constant DsaAttnParams& p [[buffer(0)]],
     uint q_stride = (p.pad0 != 0u) ? p.pad0 : (H * D);
     uint64_t pos = uint64_t(p.seq_offset) + uint64_t(t);
     uint64_t qbase = uint64_t(t) * uint64_t(q_stride) + uint64_t(head) * uint64_t(D);
+    uint nkeys = (p.use_sparse != 0u) ? p.topk : uint(pos + 1ull);
+    float scale = p.scale;
 
-    uint d0 = tid;
-    uint d1 = tid + 128u;
-    bool has0 = (d0 < D);
-    bool has1 = (d1 < D);
-    float q0 = has0 ? float(q[qbase + uint64_t(d0)]) : 0.0f;
-    float q1 = has1 ? float(q[qbase + uint64_t(d1)]) : 0.0f;
+    if (D == 256u) {
+        // Fast path: 32 lanes x 8 elems (2 half4s) = 256, ZERO barriers!
+        uint d_off = lane * 8u;
+        device const half4* qp = reinterpret_cast<device const half4*>(q + qbase + d_off);
+        float4 q0 = float4(qp[0]);
+        float4 q1 = float4(qp[1]);
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        float m = -INFINITY;
+        float l = 0.0f;
 
-    float acc0 = 0.0f, acc1 = 0.0f;
+        if (p.use_sparse == 0u) {
+            for (uint j = 0u; j < nkeys; ++j) {
+                uint64_t jbase = uint64_t(j) * 256ull + d_off;
+                device const half4* kp = reinterpret_cast<device const half4*>(k_cache + jbase);
+                device const half4* vp = reinterpret_cast<device const half4*>(v_cache + jbase);
+                float part = dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]));
+                float score = simd_sum(part) * scale;
+                float new_m = max(m, score);
+                float alpha = exp(m - new_m);
+                float prob = exp(score - new_m);
+                l = fma(l, alpha, prob);
+                acc0 = fma(float4(vp[0]), float4(prob), acc0 * alpha);
+                acc1 = fma(float4(vp[1]), float4(prob), acc1 * alpha);
+                m = new_m;
+            }
+        } else {
+            uint64_t idx_row = uint64_t(t) * uint64_t(p.topk);
+            for (uint kk = 0u; kk < nkeys; ++kk) {
+                int64_t j = int64_t(topk_indices[idx_row + kk]);
+                if (j < 0 || j > int64_t(pos)) continue;
+                uint64_t jbase = uint64_t(j) * 256ull + d_off;
+                device const half4* kp = reinterpret_cast<device const half4*>(k_cache + jbase);
+                device const half4* vp = reinterpret_cast<device const half4*>(v_cache + jbase);
+                float part = dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]));
+                float score = simd_sum(part) * scale;
+                float new_m = max(m, score);
+                float alpha = exp(m - new_m);
+                float prob = exp(score - new_m);
+                l = fma(l, alpha, prob);
+                acc0 = fma(float4(vp[0]), float4(prob), acc0 * alpha);
+                acc1 = fma(float4(vp[1]), float4(prob), acc1 * alpha);
+                m = new_m;
+            }
+        }
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        uint64_t outbase = (uint64_t(t) * uint64_t(H) + uint64_t(head)) * 256ull + d_off;
+        device half4* op = reinterpret_cast<device half4*>(out + outbase);
+        op[0] = half4(acc0 * inv_l);
+        op[1] = half4(acc1 * inv_l);
+        return;
+    }
+
+    // Generic fallback for D != 256 (e.g., tiny model D = 32..128)
+    float qv[8];
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        qv[r] = (d < D) ? float(q[qbase + d]) : 0.0f;
+        acc[r] = 0.0f;
+    }
     float m = -INFINITY;
     float l = 0.0f;
-    uint lane = tid & 31u;
-    uint warp = tid >> 5u;
-    uint parity = 0u;
-    uint ps = (p.page_size != 0u) ? p.page_size : 64u;
-
-    uint nkeys = (p.use_sparse != 0u) ? p.topk : uint(pos + 1ull);
     for (uint kk = 0u; kk < nkeys; ++kk) {
-        int64_t j;
-        if (p.use_sparse != 0u) {
-            j = int64_t(topk_indices[uint64_t(t) * uint64_t(p.topk) + uint64_t(kk)]);
-            if (j < 0 || j > int64_t(pos)) continue;
-        } else {
-            j = int64_t(kk);
-        }
-        uint64_t page = uint64_t(j) / uint64_t(ps);
-        uint64_t off = uint64_t(j) % uint64_t(ps);
-        uint64_t jbase = (page * uint64_t(ps) + off) * uint64_t(D);
-
+        int64_t j = (p.use_sparse != 0u)
+                        ? int64_t(topk_indices[uint64_t(t) * uint64_t(p.topk) + kk])
+                        : int64_t(kk);
+        if (j < 0 || j > int64_t(pos)) continue;
+        uint64_t jbase = uint64_t(j) * uint64_t(D);
         float part = 0.0f;
-        if (has0) part = fma(q0, float(k_cache[jbase + uint64_t(d0)]), part);
-        if (has1) part = fma(q1, float(k_cache[jbase + uint64_t(d1)]), part);
-        float ws = simd_sum(part);
-        if (lane == 0u) sm_red[parity][warp] = ws;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float dot = (sm_red[parity][0] + sm_red[parity][1]) +
-                    (sm_red[parity][2] + sm_red[parity][3]);
-        float score = dot * p.scale;
-
-        float v0 = has0 ? float(v_cache[jbase + uint64_t(d0)]) : 0.0f;
-        float v1 = has1 ? float(v_cache[jbase + uint64_t(d1)]) : 0.0f;
-
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < D) part = fma(qv[r], float(k_cache[jbase + d]), part);
+        }
+        float score = simd_sum(part) * scale;
         float new_m = max(m, score);
         float alpha = exp(m - new_m);
         float prob = exp(score - new_m);
-        l = l * alpha + prob;
-        acc0 = fma(prob, v0, acc0 * alpha);
-        acc1 = fma(prob, v1, acc1 * alpha);
+        l = fma(l, alpha, prob);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < D) acc[r] = fma(prob, float(v_cache[jbase + d]), acc[r] * alpha);
+        }
         m = new_m;
-        parity ^= 1u;
     }
-
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     uint64_t outbase = (uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(D);
-    if (has0) out[outbase + uint64_t(d0)] = half(acc0 * inv_l);
-    if (has1) out[outbase + uint64_t(d1)] = half(acc1 * inv_l);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        if (d < D) out[outbase + d] = half(acc[r] * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split-K FlashDecoding for MQA (T <= 8, D == 256): 16 splits x 16 heads = 256 TGs!
+// Stage 1: dsa_mqa_decode_splitk
+//   p.pad1 = num_splits (e.g. 16)
+//   Grid: (num_heads, num_splits, T), threads = 32 (1 warp/TG, ZERO barriers!)
+// ---------------------------------------------------------------------------
+kernel void dsa_mqa_decode_splitk(constant DsaAttnParams& p [[buffer(0)]],
+                                  device const half* q [[buffer(1)]],
+                                  device const half* k_cache [[buffer(2)]],
+                                  device const half* v_cache [[buffer(3)]],
+                                  device const int32_t* topk_indices [[buffer(4)]],
+                                  device float* out_part [[buffer(5)]],
+                                  device float* m_part [[buffer(6)]],
+                                  device float* l_part [[buffer(7)]],
+                                  uint3 tgid [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]]) {
+    uint head = tgid.x;
+    uint split = tgid.y;
+    uint t = tgid.z;
+    uint NS = p.pad1;
+    uint H = p.num_heads;
+    if (head >= H || split >= NS || t >= p.T) return;
+
+    uint q_stride = (p.pad0 != 0u) ? p.pad0 : (H * 256u);
+    uint64_t pos = uint64_t(p.seq_offset) + uint64_t(t);
+    uint nkeys = (p.use_sparse != 0u) ? p.topk : uint(pos + 1ull);
+    uint chunk = (nkeys + NS - 1u) / NS;
+    uint k_start = split * chunk;
+    uint k_end = min(nkeys, k_start + chunk);
+
+    uint64_t meta_idx = (uint64_t(t) * H + head) * NS + split;
+    uint d_off = lane * 8u;
+    uint64_t out_off = meta_idx * 256ull + d_off;
+
+    if (k_start >= k_end) {
+        if (lane == 0u) {
+            m_part[meta_idx] = -INFINITY;
+            l_part[meta_idx] = 0.0f;
+        }
+        device float4* op = reinterpret_cast<device float4*>(out_part + out_off);
+        op[0] = float4(0.0f);
+        op[1] = float4(0.0f);
+        return;
+    }
+
+    uint64_t qbase = uint64_t(t) * uint64_t(q_stride) + uint64_t(head) * 256ull + d_off;
+    device const half4* qp = reinterpret_cast<device const half4*>(q + qbase);
+    float4 q0 = float4(qp[0]);
+    float4 q1 = float4(qp[1]);
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    float m = -INFINITY;
+    float l = 0.0f;
+    float scale = p.scale;
+
+    if (p.use_sparse == 0u) {
+        for (uint j = k_start; j < k_end; ++j) {
+            uint64_t jbase = uint64_t(j) * 256ull + d_off;
+            device const half4* kp = reinterpret_cast<device const half4*>(k_cache + jbase);
+            device const half4* vp = reinterpret_cast<device const half4*>(v_cache + jbase);
+            float part = dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]));
+            float score = simd_sum(part) * scale;
+            float new_m = max(m, score);
+            float alpha = exp(m - new_m);
+            float prob = exp(score - new_m);
+            l = fma(l, alpha, prob);
+            acc0 = fma(float4(vp[0]), float4(prob), acc0 * alpha);
+            acc1 = fma(float4(vp[1]), float4(prob), acc1 * alpha);
+            m = new_m;
+        }
+    } else {
+        uint64_t idx_row = uint64_t(t) * uint64_t(p.topk);
+        for (uint kk = k_start; kk < k_end; ++kk) {
+            int64_t j = int64_t(topk_indices[idx_row + kk]);
+            if (j < 0 || j > int64_t(pos)) continue;
+            uint64_t jbase = uint64_t(j) * 256ull + d_off;
+            device const half4* kp = reinterpret_cast<device const half4*>(k_cache + jbase);
+            device const half4* vp = reinterpret_cast<device const half4*>(v_cache + jbase);
+            float part = dot(q0, float4(kp[0])) + dot(q1, float4(kp[1]));
+            float score = simd_sum(part) * scale;
+            float new_m = max(m, score);
+            float alpha = exp(m - new_m);
+            float prob = exp(score - new_m);
+            l = fma(l, alpha, prob);
+            acc0 = fma(float4(vp[0]), float4(prob), acc0 * alpha);
+            acc1 = fma(float4(vp[1]), float4(prob), acc1 * alpha);
+            m = new_m;
+        }
+    }
+
+    if (lane == 0u) {
+        m_part[meta_idx] = m;
+        l_part[meta_idx] = l;
+    }
+    device float4* op = reinterpret_cast<device float4*>(out_part + out_off);
+    op[0] = acc0;
+    op[1] = acc1;
+}
+
+// Stage 2: dsa_mqa_decode_combine
+// Grid: (num_heads, T, 1), threads = 32 (1 warp/head, ZERO barriers!)
+kernel void dsa_mqa_decode_combine(constant DsaAttnParams& p [[buffer(0)]],
+                                   device const float* out_part [[buffer(1)]],
+                                   device const float* m_part [[buffer(2)]],
+                                   device const float* l_part [[buffer(3)]],
+                                   device half* out [[buffer(4)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+    uint head = tgid.x;
+    uint t = tgid.y;
+    uint H = p.num_heads;
+    uint NS = p.pad1;
+    if (head >= H || t >= p.T) return;
+
+    uint64_t base_meta = (uint64_t(t) * H + head) * NS;
+    float m_max = -INFINITY;
+    for (uint s = 0u; s < NS; ++s) {
+        m_max = max(m_max, m_part[base_meta + s]);
+    }
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    float l_tot = 0.0f;
+    uint d_off = lane * 8u;
+    for (uint s = 0u; s < NS; ++s) {
+        float ls = l_part[base_meta + s];
+        if (ls <= 0.0f) continue;
+        float w = exp(m_part[base_meta + s] - m_max);
+        l_tot += ls * w;
+        device const float4* sp = reinterpret_cast<device const float4*>(
+            out_part + (base_meta + s) * 256ull + d_off);
+        acc0 = fma(sp[0], float4(w), acc0);
+        acc1 = fma(sp[1], float4(w), acc1);
+    }
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    uint64_t outbase = (uint64_t(t) * H + head) * 256ull + d_off;
+    device half4* op = reinterpret_cast<device half4*>(out + outbase);
+    op[0] = half4(acc0 * inv_l);
+    op[1] = half4(acc1 * inv_l);
 }

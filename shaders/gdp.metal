@@ -92,7 +92,9 @@ kernel void gdp_causal_conv1d_silu(constant GdpConvParams& p [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// GDP recurrent state update + q read (one threadgroup per head)
+// GDP recurrent state update + q read (Split-V: 16 V-rows/TG -> 96 TGs on 24 heads!)
+// Grid: (num_heads, ceil(v_dim/16), 1), threads = 128
+// 8 threads per V-row (16 QK-cols/thread -> only 16 FP32 registers, ZERO spill!)
 // ---------------------------------------------------------------------------
 kernel void gdp_recurrent_update(constant GdpRecurrentParams& p [[buffer(0)]],
                                  device const half* qkv [[buffer(1)]],
@@ -102,32 +104,41 @@ kernel void gdp_recurrent_update(constant GdpRecurrentParams& p [[buffer(0)]],
                                  device float* state [[buffer(5)]],
                                  device half* y_out [[buffer(6)]],
                                  device float* snapshots [[buffer(7)]],
-                                 uint head [[threadgroup_position_in_grid]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
+    uint head = tgid.x;
     uint H = p.num_heads;
     uint QK = p.qk_dim;
     uint V = p.v_dim;
     uint R = p.num_householder;
 
-    // 128 threads: 2 threads per value row (pair of 64 q columns each)
-    uint v = tid >> 1u;          // 0..63
-    uint qhalf = tid & 1u;       // 0/1
-    uint qbase = qhalf * 64u;
+    // 128 threads: 16 V-rows x 8 threads/row (each owns 16 QK columns = 4 float4s)
+    uint v = tgid.y * 16u + (tid >> 3u);
+    uint qlane = tid & 7u;        // 0..7
+    uint qbase = qlane * 16u;     // 0, 16, 32, ..., 112
     bool v_valid = (v < V);
+    bool full_qk = (QK == 128u);
 
     threadgroup float sm_k[128];
     threadgroup float sm_q[128];
     threadgroup float sm_red[4];
 
-    float S[64];
-    uint64_t state_head_base = uint64_t(head) * uint64_t(V) * uint64_t(QK);
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 64u; ++i) {
-        uint q = qbase + i;
-        if (v_valid && q < QK) {
-            S[i] = state[state_head_base + uint64_t(v) * uint64_t(QK) + uint64_t(q)];
+    float4 S0 = float4(0.0f), S1 = float4(0.0f), S2 = float4(0.0f), S3 = float4(0.0f);
+    uint64_t state_row = (uint64_t(head) * uint64_t(V) + uint64_t(v)) * uint64_t(QK);
+    if (v_valid) {
+        if (full_qk) {
+            device const float4* sp = reinterpret_cast<device const float4*>(state + state_row + qbase);
+            S0 = sp[0]; S1 = sp[1]; S2 = sp[2]; S3 = sp[3];
         } else {
-            S[i] = 0.0f;
+            float tmp[16];
+            for (uint i = 0u; i < 16u; ++i) {
+                uint q = qbase + i;
+                tmp[i] = (q < QK) ? state[state_row + q] : 0.0f;
+            }
+            S0 = float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+            S1 = float4(tmp[4], tmp[5], tmp[6], tmp[7]);
+            S2 = float4(tmp[8], tmp[9], tmp[10], tmp[11]);
+            S3 = float4(tmp[12], tmp[13], tmp[14], tmp[15]);
         }
     }
 
@@ -136,94 +147,100 @@ kernel void gdp_recurrent_update(constant GdpRecurrentParams& p [[buffer(0)]],
     uint64_t db_stride = uint64_t(H) * uint64_t(1u + R);
     float a_exp = exp(A_log[head]);
     float dtb = dt_bias[head];
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
 
     for (uint t = 0u; t < p.T; ++t) {
         uint64_t row_base = uint64_t(t) * row_stride;
-        // 1. decay state
         float decay_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(head)];
-        float g = -a_exp * mchk_softplus(decay_logit + dtb);
-        float dec = exp(g);
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 64u; ++i) S[i] *= dec;
+        float dec = exp(-a_exp * mchk_softplus(decay_logit + dtb));
+        S0 *= dec; S1 *= dec; S2 *= dec; S3 *= dec;
 
         uint64_t k_row_base = row_base + uint64_t(H) * uint64_t(QK);
         uint64_t v_row_base = row_base + uint64_t(H) * uint64_t(QK) * uint64_t(1u + R);
 
-        // 2. householder updates
+        // Householder updates
         for (uint r = 0u; r < R; ++r) {
-            uint64_t kb = k_row_base +
-                          (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(QK);
-            float kval = (tid < QK) ? float(qkv[kb + uint64_t(tid)]) : 0.0f;
+            uint64_t kb = k_row_base + (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(QK);
+            float kval = (tid < QK) ? float(qkv[kb + tid]) : 0.0f;
             sm_k[tid] = kval;
+            float wsum = simd_sum(kval * kval);
+            if (lane == 0u) sm_red[warp] = wsum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float ksum = mchk_block_reduce_sum(kval * kval, tid, 128u, sm_red);
+            float ksum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
             float ik = rsqrt(ksum + p.l2_eps);
 
-            float partial = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 64u; ++i) {
-                partial = fma(S[i], sm_k[qbase + i], partial);
-            }
-            float partner = simd_shuffle_xor(partial, ushort(1));
-            float vhat = (partial + partner) * ik;
+            threadgroup const float4* kp = reinterpret_cast<threadgroup const float4*>(sm_k + qbase);
+            float4 k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
+            float part = dot(S0, k0) + dot(S1, k1) + dot(S2, k2) + dot(S3, k3);
+            part += simd_shuffle_xor(part, ushort(4));
+            part += simd_shuffle_xor(part, ushort(2));
+            part += simd_shuffle_xor(part, ushort(1));
+            float vhat = part * ik;
 
-            uint64_t vb = v_row_base +
-                          (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(V);
-            float vin = v_valid ? float(qkv[vb + uint64_t(v)]) : 0.0f;
+            uint64_t vb = v_row_base + (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(V);
+            float vin = v_valid ? float(qkv[vb + v]) : 0.0f;
             float beta_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(H) +
                                           uint64_t(head) * uint64_t(R) + uint64_t(r)];
             float beta = mchk_sigmoid(beta_logit);
-            float delta = v_valid ? (beta * (vin - vhat)) : 0.0f;
-            float dfac = delta * ik;
+            float dfac = v_valid ? (beta * (vin - vhat) * ik) : 0.0f;
 
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 64u; ++i) {
-                S[i] = fma(dfac, sm_k[qbase + i], S[i]);
-            }
+            S0 = fma(k0, float4(dfac), S0);
+            S1 = fma(k1, float4(dfac), S1);
+            S2 = fma(k2, float4(dfac), S2);
+            S3 = fma(k3, float4(dfac), S3);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // 3. q read -> y[t, h, v]
+        // Q read -> y[t, h, v]
         uint64_t qb = row_base + uint64_t(head) * uint64_t(QK);
-        float qval = (tid < QK) ? float(qkv[qb + uint64_t(tid)]) : 0.0f;
+        float qval = (tid < QK) ? float(qkv[qb + tid]) : 0.0f;
         sm_q[tid] = qval;
+        float wsum = simd_sum(qval * qval);
+        if (lane == 0u) sm_red[warp] = wsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float qsum = mchk_block_reduce_sum(qval * qval, tid, 128u, sm_red);
+        float qsum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
         float iq = rsqrt(qsum + p.l2_eps) * p.q_scale;
 
-        float ypart = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 64u; ++i) {
-            ypart = fma(S[i], sm_q[qbase + i], ypart);
-        }
-        float ypartner = simd_shuffle_xor(ypart, ushort(1));
-        float yval = (ypart + ypartner) * iq;
+        threadgroup const float4* qp = reinterpret_cast<threadgroup const float4*>(sm_q + qbase);
+        float ypart = dot(S0, qp[0]) + dot(S1, qp[1]) + dot(S2, qp[2]) + dot(S3, qp[3]);
+        ypart += simd_shuffle_xor(ypart, ushort(4));
+        ypart += simd_shuffle_xor(ypart, ushort(2));
+        ypart += simd_shuffle_xor(ypart, ushort(1));
 
-        if (v_valid && qhalf == 0u) {
+        if (v_valid && qlane == 0u) {
             y_out[(uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] =
-                half(yval);
+                half(ypart * iq);
         }
 
-        // 4. optional post-token snapshot
-        if (p.save_snapshots != 0u) {
-            uint64_t snap_base = ((uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) +
-                                  uint64_t(v)) * uint64_t(QK);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 64u; ++i) {
-                uint q = qbase + i;
-                if (v_valid && q < QK) snapshots[snap_base + uint64_t(q)] = S[i];
+        if (p.save_snapshots != 0u && v_valid) {
+            uint64_t snap_row = ((uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) +
+                                 uint64_t(v)) * uint64_t(QK);
+            if (full_qk) {
+                device float4* dp = reinterpret_cast<device float4*>(snapshots + snap_row + qbase);
+                dp[0] = S0; dp[1] = S1; dp[2] = S2; dp[3] = S3;
+            } else {
+                float tmp[16] = {S0.x, S0.y, S0.z, S0.w, S1.x, S1.y, S1.z, S1.w,
+                                 S2.x, S2.y, S2.z, S2.w, S3.x, S3.y, S3.z, S3.w};
+                for (uint i = 0u; i < 16u; ++i) {
+                    if (qbase + i < QK) snapshots[snap_row + qbase + i] = tmp[i];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // store final state
     if (v_valid) {
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 64u; ++i) {
-            uint q = qbase + i;
-            if (q < QK) {
-                state[state_head_base + uint64_t(v) * uint64_t(QK) + uint64_t(q)] = S[i];
+        if (full_qk) {
+            device float4* dp = reinterpret_cast<device float4*>(state + state_row + qbase);
+            dp[0] = S0; dp[1] = S1; dp[2] = S2; dp[3] = S3;
+        } else {
+            float tmp[16] = {S0.x, S0.y, S0.z, S0.w, S1.x, S1.y, S1.z, S1.w,
+                             S2.x, S2.y, S2.z, S2.w, S3.x, S3.y, S3.z, S3.w};
+            for (uint i = 0u; i < 16u; ++i) {
+                if (qbase + i < QK) state[state_row + qbase + i] = tmp[i];
             }
         }
     }
