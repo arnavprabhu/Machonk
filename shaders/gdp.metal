@@ -275,7 +275,7 @@ kernel void gdp_prep_norms(constant GdpRecurrentParams& p [[buffer(0)]],
     uint64_t k_row_base = row_base + uint64_t(H) * uint64_t(QK);
     uint64_t prep_base = uint64_t(tgid) * uint64_t(2u + 2u * R);
 
-    threadgroup float sm_red[4];
+    threadgroup float sm_red[5][4];
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
 
@@ -283,24 +283,25 @@ kernel void gdp_prep_norms(constant GdpRecurrentParams& p [[buffer(0)]],
     uint64_t qb = row_base + uint64_t(head) * uint64_t(QK);
     float qv = (tid < QK) ? float(qkv[qb + tid]) : 0.0f;
     float wq = simd_sum(qv * qv);
-    if (lane == 0u) sm_red[warp] = wq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float qsum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
-        float decay_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(head)];
-        float dec = exp(-exp(A_log[head]) * mchk_softplus(decay_logit + dt_bias[head]));
-        prep[prep_base + 0u] = dec;
-        prep[prep_base + 1u] = rsqrt(qsum + p.l2_eps) * p.q_scale;
-    }
+    if (lane == 0u) sm_red[0][warp] = wq;
 
+    // All R Householder K L2 norms (R <= 4) into disjoint sm_red rows -> 1 single barrier, 0 races!
     for (uint r = 0u; r < R; ++r) {
         uint64_t kb = k_row_base + (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(QK);
         float kv = (tid < QK) ? float(qkv[kb + tid]) : 0.0f;
         float wk = simd_sum(kv * kv);
-        if (lane == 0u) sm_red[warp] = wk;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float ksum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
+        if (lane == 0u) sm_red[1u + r][warp] = wk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float qsum = (sm_red[0][0] + sm_red[0][1]) + (sm_red[0][2] + sm_red[0][3]);
+        float decay_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(head)];
+        float dec = exp(-exp(A_log[head]) * mchk_softplus(decay_logit + dt_bias[head]));
+        prep[prep_base + 0u] = dec;
+        prep[prep_base + 1u] = rsqrt(qsum + p.l2_eps) * p.q_scale;
+        for (uint r = 0u; r < R; ++r) {
+            float ksum = (sm_red[1u + r][0] + sm_red[1u + r][1]) + (sm_red[1u + r][2] + sm_red[1u + r][3]);
             float beta_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(H) +
                                           uint64_t(head) * uint64_t(R) + uint64_t(r)];
             prep[prep_base + 2u + r] = mchk_sigmoid(beta_logit);
