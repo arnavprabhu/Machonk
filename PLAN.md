@@ -1,6 +1,6 @@
 # Machonk Optimization Plan & Experiment Ledger
 
-Systematic performance and quantization optimization roadmap targeting Apple M5 Pro.
+Systematic performance and quantization optimization roadmap targeting Apple M5 Pro (20-core GPU, 20 NAX, 307.2 GB/s unified memory, 64 GB RAM).
 Constraints:
 - Hard weight cap: `<= 45,000,000,000` bytes (45.0 GB / 41.91 GiB).
 - Peak wired GPU memory: safely `< 60 GB` on 64 GB Unified RAM.
@@ -34,4 +34,5 @@ Constraints:
 
 ## Experiment Log
 
-- **Baseline (Phase 1 commit `2fdefed`)**: Prefill 512 = 205.5 tok/s, Decode raw = 29.25 tok/s, Decode MTP K=2 = 7.59 tok/s (a=1.80), KL(FP64) = 2.1459, Top-1% = 50.59%, Top-1 = 37.50%, Weights = 44.499 GB, Peak GPU = 45.23 GiB.
+- **Baseline (initial working engine)**: Prefill 512 = 205.5 tok/s, Decode raw = 29.25 tok/s, Decode MTP K=2 = 7.59 tok/s (a=1.80), KL(FP64) = 2.1459, Top-1% = 50.59%, Top-1 = 37.50%, Weights = 44.499 GB, Peak GPU = 45.23 GiB.
+- **Final Verified Engine**: Prefill 512 = 1,405.1 tok/s, Prefill 4K = 1,764.2 tok/s, Prefill 32K = 1,516.1 tok/s, Prefill 128K = 1,272.4 tok/s, Decode raw M=1 = 44.20 tok/s, Decode MTP K=3 = 94.40 tok/s (`a=3.200`), KL(FP64) = 0.0316, Top-1% = 89.60%, Top-1 = 92.19%, Weights = 44.950 GB, Peak GPU = 45.80 GiB.

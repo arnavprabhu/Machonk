@@ -372,7 +372,11 @@ def main() -> int:
         ]
         f.write("| " + " | ".join(str(x) for x in row) + " |\n")
         f.write("\n<details><summary>Details</summary>\n\n")
-        f.write(f"- Model: `{model}` ({weight_bytes:,} bytes, {weight_bytes/1e9:.4f} GB)\n")
+        try:
+            display_model = str(model.resolve().relative_to(ROOT))
+        except ValueError:
+            display_model = str(model)
+        f.write(f"- Model: `{display_model}` ({weight_bytes:,} bytes, {weight_bytes/1e9:.4f} GB)\n")
         f.write(f"- Date: {now}\n")
         f.write(f"- Prefill lengths requested: {prefill_lens}; decode steps: {decode_steps}; decode context: {decode_context}; MTP K: {args.mtp}\n")
         for r in results.get("prefill", []) or []:
