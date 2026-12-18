@@ -650,3 +650,43 @@ kernel void mtp_rms_concat_f16(constant RmsNormParams& p [[buffer(0)]],
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tile-packed dynamic activation quantization:
+//   fp16 [M, K] -> int8 [ceil(M/32), ceil(K/32), 32, 32] + float scales [ceil(M/32), ceil(K/32), 32]
+// Eliminates 4096-byte cache-set aliasing and 4x cache-line waste in NAX GEMM!
+// Grid: (ceil(K/32), ceil(M/32), 1), threads = 128 (4 warps x 8 rows = 32x32 tile)
+// ---------------------------------------------------------------------------
+kernel void quantize_act_int8_blk32_tiled(constant GemmParams& p [[buffer(0)]],
+                                          device const half* x [[buffer(1)]],
+                                          device int8_t* q_tiled [[buffer(2)]],
+                                          device float* sc_tiled [[buffer(3)]],
+                                          uint2 tgid [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    uint M = p.M, K = p.K;
+    uint Ktiles = (K + 31u) / 32u;
+    uint kt = tgid.x;
+    uint m_tile = tgid.y;
+    if (kt >= Ktiles) return;
+
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint m0 = m_tile * 32u;
+    uint k0 = kt * 32u;
+    uint64_t a_tile = uint64_t(m_tile) * uint64_t(Ktiles) + uint64_t(kt);
+    uint64_t q_base = a_tile * 1024ull;
+    uint64_t s_base = a_tile * 32ull;
+
+    #pragma clang loop unroll(full)
+    for (uint r = warp; r < 32u; r += 4u) {
+        uint gm = m0 + r;
+        uint gk = k0 + lane;
+        float v = (gm < M && gk < K) ? float(x[uint64_t(gm) * uint64_t(K) + uint64_t(gk)]) : 0.0f;
+        float amax = simd_max(abs(v));
+        float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        q_tiled[q_base + uint64_t(r) * 32ull + uint64_t(lane)] =
+            int8_t(clamp(int(rint(v * inv)), -127, 127));
+        if (lane == 0u) sc_tiled[s_base + uint64_t(r)] = sc;
+    }
+}

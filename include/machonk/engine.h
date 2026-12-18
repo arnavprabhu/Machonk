@@ -95,7 +95,7 @@ private:
 // Runtime configuration / sampling
 // ---------------------------------------------------------------------------
 struct EngineConfig {
-    int max_prefill_chunk = 512;
+    int max_prefill_chunk = 2048;
     int max_seq_len = 131072 + 4096;
     int max_mtp = 6;
     int kv_page_size = 64;

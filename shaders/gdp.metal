@@ -91,6 +91,71 @@ kernel void gdp_causal_conv1d_silu(constant GdpConvParams& p [[buffer(0)]],
     conv_state[sptr + 2ull] = half(c2);
 }
 
+// Parallel FIR Conv1d + SiLU for prefill (T >= 16): 32-128x more TGs across T!
+// Read-only on conv_state (race-free!); followed by gdp_conv_state_save.
+// Grid: (ceil(conv_dim/256), ceil(T/16), 1), threads = 256
+kernel void gdp_causal_conv1d_silu_prefill(constant GdpConvParams& p [[buffer(0)]],
+                                           device const half* x [[buffer(1)]],
+                                           device const half* conv_weight [[buffer(2)]],
+                                           device const half* conv_state [[buffer(3)]],
+                                           device half* y [[buffer(4)]],
+                                           uint2 tgid [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    uint conv_dim = p.conv_dim;
+    uint d = tgid.x * 256u + tid;
+    uint t0 = tgid.y * 16u;
+    if (d >= conv_dim || t0 >= p.T) return;
+    uint x_stride = (p.pad0 != 0u) ? p.pad0 : conv_dim;
+    uint64_t wbase = uint64_t(d) * 4ull;
+    float w0 = float(conv_weight[wbase + 0ull]);
+    float w1 = float(conv_weight[wbase + 1ull]);
+    float w2 = float(conv_weight[wbase + 2ull]);
+    float w3 = float(conv_weight[wbase + 3ull]);
+
+    float c0, c1, c2;
+    if (t0 == 0u) {
+        if (p.is_prefill != 0u) {
+            c0 = 0.0f; c1 = 0.0f; c2 = 0.0f;
+        } else {
+            uint64_t sptr = uint64_t(p.state_slot) * uint64_t(conv_dim) * 3ull + uint64_t(d) * 3ull;
+            c0 = float(conv_state[sptr + 0ull]);
+            c1 = float(conv_state[sptr + 1ull]);
+            c2 = float(conv_state[sptr + 2ull]);
+        }
+    } else {
+        c0 = float(x[uint64_t(t0 - 3u) * uint64_t(x_stride) + uint64_t(d)]);
+        c1 = float(x[uint64_t(t0 - 2u) * uint64_t(x_stride) + uint64_t(d)]);
+        c2 = float(x[uint64_t(t0 - 1u) * uint64_t(x_stride) + uint64_t(d)]);
+    }
+
+    uint t_end = min(p.T, t0 + 16u);
+    for (uint t = t0; t < t_end; ++t) {
+        float xv = float(x[uint64_t(t) * uint64_t(x_stride) + uint64_t(d)]);
+        float acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * xv;
+        y[uint64_t(t) * uint64_t(conv_dim) + uint64_t(d)] = half(mchk_silu(acc));
+        c0 = c1;
+        c1 = c2;
+        c2 = xv;
+    }
+}
+
+// Save last 3 input tokens into rolling conv_state (requires T >= 3)
+// Grid: (ceil(conv_dim/256), 1, 1), threads = 256
+kernel void gdp_conv_state_save(constant GdpConvParams& p [[buffer(0)]],
+                                device const half* x [[buffer(1)]],
+                                device half* conv_state [[buffer(2)]],
+                                uint tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    uint conv_dim = p.conv_dim;
+    uint d = tgid * 256u + tid;
+    if (d >= conv_dim) return;
+    uint x_stride = (p.pad0 != 0u) ? p.pad0 : conv_dim;
+    uint64_t sptr = uint64_t(p.state_slot) * uint64_t(conv_dim) * 3ull + uint64_t(d) * 3ull;
+    conv_state[sptr + 0ull] = x[uint64_t(p.T - 3u) * uint64_t(x_stride) + uint64_t(d)];
+    conv_state[sptr + 1ull] = x[uint64_t(p.T - 2u) * uint64_t(x_stride) + uint64_t(d)];
+    conv_state[sptr + 2ull] = x[uint64_t(p.T - 1u) * uint64_t(x_stride) + uint64_t(d)];
+}
+
 // ---------------------------------------------------------------------------
 // GDP recurrent state update + q read (Split-V: 16 V-rows/TG -> 96 TGs on 24 heads!)
 // Grid: (num_heads, ceil(v_dim/16), 1), threads = 128

@@ -108,7 +108,7 @@ struct Args {
     uint64_t seed = 0xC0FFEE123456789ULL;
     int decode_steps = 64;
     int decode_context = 4096;
-    int chunk = 512;
+    int chunk = 2048;
     int max_seq_len = 131072 + 4096;
     int prefill_logit_rows = 1;
     bool dump_logits = false;

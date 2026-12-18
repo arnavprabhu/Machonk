@@ -830,8 +830,8 @@ struct Engine::Impl {
             bind(e, wbuf, (NSUInteger)w.scale_off, 3);
             bind(e, out, o_bytes, 4);
             dispatch(e, ceil_div(w.N, 32), 1, 1, 256);
-        } else if ((size_t)M * (size_t)K <= lin_act_cap) {
-            set_pipe(ctx, "quantize_act_int8_blk32_f32");
+        } else if ((size_t)ceil_div(M, 32) * 32 * (size_t)ceil_div(K, 32) * 32 <= lin_act_cap) {
+            set_pipe(ctx, "quantize_act_int8_blk32_tiled");
             e = ctx.compute();
             GemmParams qp{};
             qp.M = M;
@@ -840,7 +840,7 @@ struct Engine::Impl {
             bind(e, A, a_bytes, 1);
             bind(e, b_lin_act_i8, 0, 2);
             bind(e, b_lin_act_sc, 0, 3);
-            dispatch(e, ceil_div(M * ceil_div(K, 32), 4), 1, 1, 128);
+            dispatch(e, ceil_div(K, 32), ceil_div(M, 32), 1, 128);
 
             set_pipe(ctx, preq_name);
             e = ctx.compute();
@@ -927,8 +927,6 @@ struct Engine::Impl {
         enc_linear(ctx, b_x_mixer, 0, T, D, wdb, b_gdp_decay_beta, 0, true);
 
         {
-            set_pipe(ctx, "gdp_causal_conv1d_silu");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
             GdpConvParams p{};
             p.T = T;
             p.conv_dim = gdp_conv_dim;
@@ -936,12 +934,32 @@ struct Engine::Impl {
             p.is_prefill = 0; // state carried in conv_state; reset() zeroes it
             p.state_slot = 0;
             p.pad0 = gdp_qkv_dim;
-            set_params(e, p);
-            bind(e, raw_buf, 0, 1);
-            bind_desc(e, bw.gdp_conv, 2);
-            bind(e, st.conv_state, 0, 3);
-            bind(e, b_gdp_conv, 0, 4);
-            dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+            if (T >= 16) {
+                set_pipe(ctx, "gdp_causal_conv1d_silu_prefill");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, raw_buf, 0, 1);
+                bind_desc(e, bw.gdp_conv, 2);
+                bind(e, st.conv_state, 0, 3);
+                bind(e, b_gdp_conv, 0, 4);
+                dispatch(e, ceil_div(gdp_conv_dim, 256), ceil_div(T, 16), 1, 256);
+
+                set_pipe(ctx, "gdp_conv_state_save");
+                e = ctx.compute();
+                set_params(e, p);
+                bind(e, raw_buf, 0, 1);
+                bind(e, st.conv_state, 0, 2);
+                dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+            } else {
+                set_pipe(ctx, "gdp_causal_conv1d_silu");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, raw_buf, 0, 1);
+                bind_desc(e, bw.gdp_conv, 2);
+                bind(e, st.conv_state, 0, 3);
+                bind(e, b_gdp_conv, 0, 4);
+                dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+            }
         }
         {
             GdpRecurrentParams p{};
@@ -1709,7 +1727,7 @@ struct Engine::Impl {
         static const char* kKernels[] = {
             "wide_residual_init", "wide_residual_step", "rms_norm_f16", "rms_norm_f32",
             "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
-            "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32",
+            "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32", "quantize_act_int8_blk32_tiled",
             "argmax_f32_stage1", "argmax_f32_stage2", "mtp_rms_concat_f16",
             "linear_f16_gemv", "linear_f16_gemv_smallm",
             "linear_f16_gemm", "linear_int8_blk32_gemv", "linear_int8_blk32_gemv_smallm",
@@ -1719,6 +1737,7 @@ struct Engine::Impl {
             "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
             "linear_mxfp3_gemm_nax", "linear_mxfp3_gemm_nax_preq",
             "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
+            "gdp_causal_conv1d_silu_prefill", "gdp_conv_state_save",
             "gdp_prep_norms", "gdp_recurrent_update", "gdp_recurrent_update_fast",
             "gdp_gated_rms_norm", "dsa_kv_write_f16",
             "dsa_indexer_k_norm_write", "dsa_indexer_topk",
@@ -1790,13 +1809,15 @@ struct Engine::Impl {
         alloc(b_k_tmp, "k_tmp", (size_t)C * dsa_d * half);
         alloc(b_v_tmp, "v_tmp", (size_t)C * dsa_d * half);
         uint32_t max_lin_k = std::max({D, mc.dense_hidden_dim, gdp_conv_dim, dsa_H * dsa_d, moe_inter});
-        lin_act_cap = (size_t)C * (size_t)max_lin_k;
+        uint32_t c_pad32 = ceil_div(C, 32) * 32;
+        uint32_t k_pad32 = ceil_div(max_lin_k, 32) * 32;
+        lin_act_cap = (size_t)c_pad32 * (size_t)k_pad32;
         alloc(b_lin_act_i8, "lin_act_i8", lin_act_cap);
-        alloc(b_lin_act_sc, "lin_act_sc", (size_t)C * ceil_div(max_lin_k, 32) * f32);
+        alloc(b_lin_act_sc, "lin_act_sc", (size_t)c_pad32 * (k_pad32 / 32) * f32);
 
         alloc(b_dense_inter, "dense_inter", (size_t)C * mc.dense_hidden_dim * half);
         alloc(b_shared_inter, "shared_inter", (size_t)C * moe_inter * half);
-        alloc(b_expert_inter, "expert_inter", (size_t)C * moe_K * moe_inter * half);
+        alloc(b_expert_inter, "expert_inter", (size_t)8 * moe_K * moe_inter * half);
         alloc(b_expert_slot_out, "expert_slot_out", (size_t)C * moe_K * moe_latent * f32);
         alloc(b_router_logits, "router_logits", (size_t)C * moe_E * f32);
         alloc(b_topk_ids, "topk_ids", (size_t)C * moe_K * 4);
@@ -2561,13 +2582,29 @@ struct Engine::Impl {
                         enc_linear(ctx, b_x_mixer, 0, T, D, wdb, b_gdp_decay_beta, 0, true);
                     });
                     t_gdp_core += gpu_ms([&](Ctx& ctx) {
-                        set_pipe(ctx, "gdp_causal_conv1d_silu");
-                        auto e = ctx.compute();
                         GdpConvParams cp{T, gdp_conv_dim, gdp_K, 0, 0, gdp_qkv_dim, 0, 0};
-                        set_params(e, cp);
-                        bind(e, raw_buf, 0, 1); bind_desc(e, bw.gdp_conv, 2);
-                        bind(e, st.conv_state, 0, 3); bind(e, b_gdp_conv, 0, 4);
-                        dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+                        id<MTLComputeCommandEncoder> e = nil;
+                        if (T >= 16) {
+                            set_pipe(ctx, "gdp_causal_conv1d_silu_prefill");
+                            e = ctx.compute();
+                            set_params(e, cp);
+                            bind(e, raw_buf, 0, 1); bind_desc(e, bw.gdp_conv, 2);
+                            bind(e, st.conv_state, 0, 3); bind(e, b_gdp_conv, 0, 4);
+                            dispatch(e, ceil_div(gdp_conv_dim, 256), ceil_div(T, 16), 1, 256);
+
+                            set_pipe(ctx, "gdp_conv_state_save");
+                            e = ctx.compute();
+                            set_params(e, cp);
+                            bind(e, raw_buf, 0, 1); bind(e, st.conv_state, 0, 2);
+                            dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+                        } else {
+                            set_pipe(ctx, "gdp_causal_conv1d_silu");
+                            e = ctx.compute();
+                            set_params(e, cp);
+                            bind(e, raw_buf, 0, 1); bind_desc(e, bw.gdp_conv, 2);
+                            bind(e, st.conv_state, 0, 3); bind(e, b_gdp_conv, 0, 4);
+                            dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+                        }
 
                         GdpRecurrentParams rp{T, gdp_H, gdp_dk, gdp_dv, gdp_R, 0,
                                               1.0f / std::sqrt((float)gdp_dk), 1e-6f};

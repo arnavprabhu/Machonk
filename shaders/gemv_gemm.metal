@@ -1189,30 +1189,18 @@ kernel void linear_int8_blk32_gemm_nax_preq(constant GemmParams& p [[buffer(0)]]
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
 
-    uint lm = tid >> 2u;
-    uint kc = (tid & 3u) * 8u;
-    uint gm_load = m0 + lm;
     uint gn_load = n0 + tid;
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
     uint n_tile = (n0 >> 5u) + warp;
+    uint64_t a_m_base = uint64_t(tgid.y) * uint64_t(Ktiles);
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
         uint buf = kt & 1u;
-        uint k0 = kt * 32u;
-        if (gm_load < M && k0 + kc + 8u <= K) {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
-                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else if (gm_load < M) {
-            for (uint c = 0u; c < 8u; ++c) {
-                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
-            }
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
-            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
-        }
+        uint64_t a_tile = a_m_base + uint64_t(kt);
+        *reinterpret_cast<threadgroup uint2*>(smA[buf] + tid * 8u) =
+            *reinterpret_cast<device const uint2*>(A_i8 + a_tile * 1024ull + uint64_t(tid) * 8ull);
+        if (tid < 32u) sA[buf][tid] = A_sc[a_tile * 32ull + uint64_t(tid)];
 
         if (gn_load < N) {
             uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
@@ -1290,30 +1278,18 @@ kernel void linear_mxfp4_gemm_nax_preq(constant GemmParams& p [[buffer(0)]],
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
 
-    uint lm = tid >> 2u;
-    uint kc = (tid & 3u) * 8u;
-    uint gm_load = m0 + lm;
     uint gn_load = n0 + tid;
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
     uint n_tile = (n0 >> 5u) + warp;
+    uint64_t a_m_base = uint64_t(tgid.y) * uint64_t(Ktiles);
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
         uint buf = kt & 1u;
-        uint k0 = kt * 32u;
-        if (gm_load < M && k0 + kc + 8u <= K) {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
-                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else if (gm_load < M) {
-            for (uint c = 0u; c < 8u; ++c) {
-                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
-            }
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
-            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
-        }
+        uint64_t a_tile = a_m_base + uint64_t(kt);
+        *reinterpret_cast<threadgroup uint2*>(smA[buf] + tid * 8u) =
+            *reinterpret_cast<device const uint2*>(A_i8 + a_tile * 1024ull + uint64_t(tid) * 8ull);
+        if (tid < 32u) sA[buf][tid] = A_sc[a_tile * 32ull + uint64_t(tid)];
 
         threadgroup char4* dst4 = reinterpret_cast<threadgroup char4*>(smB[buf] + tid * 32u);
         if (gn_load < N) {
@@ -1405,30 +1381,18 @@ kernel void linear_mxfp3_gemm_nax_preq(constant GemmParams& p [[buffer(0)]],
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
 
-    uint lm = tid >> 2u;
-    uint kc = (tid & 3u) * 8u;
-    uint gm_load = m0 + lm;
     uint gn_load = n0 + tid;
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
     uint n_tile = (n0 >> 5u) + warp;
+    uint64_t a_m_base = uint64_t(tgid.y) * uint64_t(Ktiles);
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
         uint buf = kt & 1u;
-        uint k0 = kt * 32u;
-        if (gm_load < M && k0 + kc + 8u <= K) {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) =
-                *reinterpret_cast<device const uint2*>(A_i8 + uint64_t(gm_load) * K + k0 + kc);
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else if (gm_load < M) {
-            for (uint c = 0u; c < 8u; ++c) {
-                smA[buf][lm * 32u + kc + c] = (k0 + kc + c < K) ? A_i8[uint64_t(gm_load) * K + k0 + kc + c] : int8_t(0);
-            }
-            if ((tid & 3u) == 0u) sA[buf][lm] = A_sc[uint64_t(gm_load) * Ktiles + kt];
-        } else {
-            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
-            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
-        }
+        uint64_t a_tile = a_m_base + uint64_t(kt);
+        *reinterpret_cast<threadgroup uint2*>(smA[buf] + tid * 8u) =
+            *reinterpret_cast<device const uint2*>(A_i8 + a_tile * 1024ull + uint64_t(tid) * 8ull);
+        if (tid < 32u) sA[buf][tid] = A_sc[a_tile * 32ull + uint64_t(tid)];
 
         threadgroup char4* dst4 = reinterpret_cast<threadgroup char4*>(smB[buf] + tid * 32u);
         if (gn_load < N) {
