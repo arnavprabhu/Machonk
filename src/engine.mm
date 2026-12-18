@@ -331,6 +331,15 @@ struct Engine::Impl {
     id<MTLBuffer> b_latent = nil;
     id<MTLBuffer> b_routed_latent = nil;
     id<MTLBuffer> b_routed_norm = nil;
+    id<MTLBuffer> b_moe_offsets = nil;
+    id<MTLBuffer> b_moe_tiles = nil;
+    id<MTLBuffer> b_moe_indirect_w1 = nil;
+    id<MTLBuffer> b_moe_indirect_w2 = nil;
+    id<MTLBuffer> b_moe_sorted_tok = nil;
+    id<MTLBuffer> b_moe_sorted_slot = nil;
+    id<MTLBuffer> b_moe_sorted_wt = nil;
+    id<MTLBuffer> b_moe_act_i8 = nil;
+    id<MTLBuffer> b_moe_act_sc = nil;
 
     id<MTLBuffer> b_final_read = nil;
     id<MTLBuffer> b_target_hidden = nil;
@@ -1105,37 +1114,155 @@ struct Engine::Impl {
         std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
         id<MTLBuffer> tbuf = model->slab_buffer(mw.table->slab_id);
         NSUInteger toff = (NSUInteger)mw.table->data_offset;
-        {
-            set_pipe(ctx, "moe_experts_w1_act");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
-            set_params(e, ep);
-            bind(e, b_latent, 0, 1);
-            bind(e, b_topk_ids, 0, 2);
-            bind(e, tbuf, toff, 3);
-            bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
-            bind(e, b_expert_inter, 0, 5);
-            dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
-        }
-        {
-            MoeExpertParams ep2 = ep;
-            ep2.pad0 = mw.w2_blob->flags;
-            set_pipe(ctx, "moe_experts_w2_slot");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
-            set_params(e, ep2);
-            bind(e, b_expert_inter, 0, 1);
-            bind(e, b_topk_ids, 0, 2);
-            bind(e, b_topk_weights, 0, 3);
-            bind(e, tbuf, toff, 4);
-            bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
-            bind(e, b_expert_slot_out, 0, 6);
-            dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
+        if (T == 1) {
+            {
+                set_pipe(ctx, "moe_experts_w1_act");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, ep);
+                bind(e, b_latent, 0, 1);
+                bind(e, b_topk_ids, 0, 2);
+                bind(e, tbuf, toff, 3);
+                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
+                bind(e, b_expert_inter, 0, 5);
+                dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
+            }
+            {
+                MoeExpertParams ep2 = ep;
+                ep2.pad0 = mw.w2_blob->flags;
+                set_pipe(ctx, "moe_experts_w2_slot");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_expert_inter, 0, 1);
+                bind(e, b_topk_ids, 0, 2);
+                bind(e, b_topk_weights, 0, 3);
+                bind(e, tbuf, toff, 4);
+                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
+                bind(e, b_expert_slot_out, 0, 6);
+                dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
 
-            set_pipe(ctx, "moe_experts_w2_sum");
-            e = ctx.compute();
-            set_params(e, ep2);
-            bind(e, b_expert_slot_out, 0, 1);
-            bind(e, b_routed_latent, 0, 2);
-            dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                set_pipe(ctx, "moe_experts_w2_sum");
+                e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_expert_slot_out, 0, 1);
+                bind(e, b_routed_latent, 0, 2);
+                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+            }
+        } else {
+            // Token-grouped MoE with compact work-tile indirect dispatch:
+            //   T <= 8: pure SIMT over ONLY active experts
+            //   T > 8:  pure double-buffered NAX 32x128x32 INT8xINT8
+            {
+                set_pipe(ctx, "moe_group_sort");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                MoeExpertParams sp = ep;
+                sp.pad0 = moe_E;
+                set_params(e, sp);
+                bind(e, b_topk_ids, 0, 1);
+                bind(e, b_topk_weights, 0, 2);
+                bind(e, b_moe_tiles, 0, 3);
+                bind(e, b_moe_sorted_tok, 0, 4);
+                bind(e, b_moe_sorted_slot, 0, 5);
+                bind(e, b_moe_sorted_wt, 0, 6);
+                bind(e, b_moe_indirect_w1, 0, 7);
+                bind(e, b_moe_indirect_w2, 0, 8);
+                dispatch(e, 1, 1, 1, 256);
+            }
+            if (T <= 8) {
+                set_pipe(ctx, "moe_grouped_w1_simt");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, ep);
+                bind(e, b_latent, 0, 1);
+                bind(e, b_moe_tiles, 0, 2);
+                bind(e, b_moe_sorted_tok, 0, 3);
+                bind(e, tbuf, toff, 4);
+                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 5);
+                bind(e, b_expert_inter, 0, 6);
+                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                     indirectBufferOffset:0
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                MoeExpertParams ep2 = ep;
+                ep2.pad0 = mw.w2_blob->flags;
+                set_pipe(ctx, "moe_grouped_w2_simt");
+                e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_expert_inter, 0, 1);
+                bind(e, b_moe_tiles, 0, 2);
+                bind(e, b_moe_sorted_slot, 0, 3);
+                bind(e, b_moe_sorted_wt, 0, 4);
+                bind(e, tbuf, toff, 5);
+                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 6);
+                bind(e, b_expert_slot_out, 0, 7);
+                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                     indirectBufferOffset:0
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                set_pipe(ctx, "moe_experts_w2_sum");
+                e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_expert_slot_out, 0, 1);
+                bind(e, b_routed_latent, 0, 2);
+                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+            } else {
+                set_pipe(ctx, "quantize_act_int8_blk32_f32");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                GemmParams qp{};
+                qp.M = T;
+                qp.K = moe_latent;
+                set_params(e, qp);
+                bind(e, b_latent, 0, 1);
+                bind(e, b_moe_act_i8, 0, 2);
+                bind(e, b_moe_act_sc, 0, 3);
+                dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
+
+                set_pipe(ctx, "moe_grouped_w1_act_nax");
+                e = ctx.compute();
+                set_params(e, ep);
+                bind(e, b_moe_act_i8, 0, 1);
+                bind(e, b_moe_act_sc, 0, 2);
+                bind(e, b_moe_tiles, 0, 3);
+                bind(e, b_moe_sorted_tok, 0, 4);
+                bind(e, tbuf, toff, 5);
+                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 6);
+                bind(e, b_expert_inter, 0, 7);
+                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                     indirectBufferOffset:0
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                set_pipe(ctx, "quantize_act_int8_blk32_f32");
+                e = ctx.compute();
+                qp.M = T * moe_K;
+                qp.K = moe_inter;
+                set_params(e, qp);
+                bind(e, b_expert_inter, 0, 1);
+                bind(e, b_moe_act_i8, 0, 2);
+                bind(e, b_moe_act_sc, 0, 3);
+                dispatch(e, ceil_div((T * moe_K) * ceil_div(moe_inter, 32), 4), 1, 1, 128);
+
+                MoeExpertParams ep2 = ep;
+                ep2.pad0 = mw.w2_blob->flags;
+                set_pipe(ctx, "moe_grouped_w2_nax");
+                e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_moe_act_i8, 0, 1);
+                bind(e, b_moe_act_sc, 0, 2);
+                bind(e, b_moe_tiles, 0, 3);
+                bind(e, b_moe_sorted_slot, 0, 4);
+                bind(e, b_moe_sorted_wt, 0, 5);
+                bind(e, tbuf, toff, 6);
+                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 7);
+                bind(e, b_expert_slot_out, 0, 8);
+                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                     indirectBufferOffset:0
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                set_pipe(ctx, "moe_experts_w2_sum");
+                e = ctx.compute();
+                set_params(e, ep2);
+                bind(e, b_expert_slot_out, 0, 1);
+                bind(e, b_routed_latent, 0, 2);
+                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+            }
         }
         enc_rms_f16(ctx, T, moe_latent, mc.norm_eps, b_routed_latent, 0, mw.expert_norm,
                     b_routed_norm, 0, 0);
@@ -1440,15 +1567,16 @@ struct Engine::Impl {
         static const char* kKernels[] = {
             "wide_residual_init", "wide_residual_step", "rms_norm_f16", "rms_norm_f32",
             "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
-            "quantize_act_int8_blk32", "linear_f16_gemv", "linear_f16_gemv_smallm",
+            "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32", "linear_f16_gemv", "linear_f16_gemv_smallm",
             "linear_f16_gemm", "linear_int8_blk32_gemv", "linear_int8_blk32_gemv_smallm",
             "linear_int8_blk32_gemm_nax", "linear_mxfp4_gemv", "linear_mxfp4_gemv_smallm",
             "linear_mxfp4_gemm_nax", "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
             "linear_mxfp3_gemm_nax", "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
             "gdp_recurrent_update", "gdp_gated_rms_norm", "dsa_kv_write_f16",
             "dsa_indexer_k_norm_write", "dsa_indexer_topk", "dsa_sparse_mqa_fwd",
-            "moe_router_topk", "moe_experts_w1_act", "moe_experts_w2_slot",
-            "moe_experts_w2_sum", "moe_experts_w2_reduce"
+            "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
+            "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
+            "moe_grouped_w2_simt", "moe_grouped_w2_nax", "moe_experts_w2_reduce"
         };
         for (const char* kn : kKernels) {
             id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:kn]];
@@ -1515,6 +1643,15 @@ struct Engine::Impl {
         alloc(b_latent, "latent", (size_t)C * moe_latent * half);
         alloc(b_routed_latent, "routed_latent", (size_t)C * moe_latent * half);
         alloc(b_routed_norm, "routed_norm", (size_t)C * moe_latent * half);
+        alloc(b_moe_offsets, "moe_offsets", (size_t)(moe_E + 1) * 4);
+        alloc(b_moe_tiles, "moe_tiles", (size_t)(moe_E + (C * moe_K) / 8 + 16) * 16);
+        alloc(b_moe_indirect_w1, "moe_indirect_w1", 16);
+        alloc(b_moe_indirect_w2, "moe_indirect_w2", 16);
+        alloc(b_moe_sorted_tok, "moe_sorted_tok", (size_t)C * moe_K * 4);
+        alloc(b_moe_sorted_slot, "moe_sorted_slot", (size_t)C * moe_K * 4);
+        alloc(b_moe_sorted_wt, "moe_sorted_wt", (size_t)C * moe_K * f32);
+        alloc(b_moe_act_i8, "moe_act_i8", (size_t)C * moe_K * moe_inter);
+        alloc(b_moe_act_sc, "moe_act_sc", (size_t)C * moe_K * ceil_div(moe_inter, 32) * f32);
 
         alloc(b_final_read, "final_read", (size_t)C * D * half);
         alloc(b_target_hidden, "target_hidden", (size_t)C * D * half);
@@ -2258,35 +2395,121 @@ struct Engine::Impl {
                         std::memcpy(ep.w1_lut, mw.w1_blob->lut, 8); std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
                         id<MTLBuffer> tbuf = model->slab_buffer(mw.table->slab_id);
                         NSUInteger toff = (NSUInteger)mw.table->data_offset;
-                        t_moe_w1 += gpu_ms([&](Ctx& ctx) {
-                            set_pipe(ctx, "moe_experts_w1_act");
-                            auto e = ctx.compute();
-                            set_params(e, ep);
-                            bind(e, b_latent, 0, 1); bind(e, b_topk_ids, 0, 2);
-                            bind(e, tbuf, toff, 3);
-                            bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
-                            bind(e, b_expert_inter, 0, 5);
-                            dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
-                        });
-                        t_moe_w2 += gpu_ms([&](Ctx& ctx) {
-                            MoeExpertParams ep2 = ep;
-                            ep2.pad0 = mw.w2_blob->flags;
-                            set_pipe(ctx, "moe_experts_w2_slot");
-                            auto e = ctx.compute();
-                            set_params(e, ep2);
-                            bind(e, b_expert_inter, 0, 1); bind(e, b_topk_ids, 0, 2);
-                            bind(e, b_topk_weights, 0, 3); bind(e, tbuf, toff, 4);
-                            bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
-                            bind(e, b_expert_slot_out, 0, 6);
-                            dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
+                        if (T == 1) {
+                            t_moe_w1 += gpu_ms([&](Ctx& ctx) {
+                                set_pipe(ctx, "moe_experts_w1_act");
+                                auto e = ctx.compute();
+                                set_params(e, ep);
+                                bind(e, b_latent, 0, 1); bind(e, b_topk_ids, 0, 2);
+                                bind(e, tbuf, toff, 3);
+                                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
+                                bind(e, b_expert_inter, 0, 5);
+                                dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
+                            });
+                            t_moe_w2 += gpu_ms([&](Ctx& ctx) {
+                                MoeExpertParams ep2 = ep;
+                                ep2.pad0 = mw.w2_blob->flags;
+                                set_pipe(ctx, "moe_experts_w2_slot");
+                                auto e = ctx.compute();
+                                set_params(e, ep2);
+                                bind(e, b_expert_inter, 0, 1); bind(e, b_topk_ids, 0, 2);
+                                bind(e, b_topk_weights, 0, 3); bind(e, tbuf, toff, 4);
+                                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
+                                bind(e, b_expert_slot_out, 0, 6);
+                                dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
 
-                            set_pipe(ctx, "moe_experts_w2_sum");
-                            e = ctx.compute();
-                            set_params(e, ep2);
-                            bind(e, b_expert_slot_out, 0, 1);
-                            bind(e, b_routed_latent, 0, 2);
-                            dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
-                        });
+                                set_pipe(ctx, "moe_experts_w2_sum");
+                                e = ctx.compute();
+                                set_params(e, ep2);
+                                bind(e, b_expert_slot_out, 0, 1);
+                                bind(e, b_routed_latent, 0, 2);
+                                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                            });
+                        } else {
+                            t_moe_w1 += gpu_ms([&](Ctx& ctx) {
+                                set_pipe(ctx, "moe_group_sort");
+                                auto e = ctx.compute();
+                                MoeExpertParams sp = ep; sp.pad0 = moe_E;
+                                set_params(e, sp);
+                                bind(e, b_topk_ids, 0, 1); bind(e, b_topk_weights, 0, 2);
+                                bind(e, b_moe_tiles, 0, 3); bind(e, b_moe_sorted_tok, 0, 4);
+                                bind(e, b_moe_sorted_slot, 0, 5); bind(e, b_moe_sorted_wt, 0, 6);
+                                bind(e, b_moe_indirect_w1, 0, 7); bind(e, b_moe_indirect_w2, 0, 8);
+                                dispatch(e, 1, 1, 1, 256);
+
+                                if (T <= 8) {
+                                    set_pipe(ctx, "moe_grouped_w1_simt");
+                                    e = ctx.compute();
+                                    set_params(e, ep);
+                                    bind(e, b_latent, 0, 1); bind(e, b_moe_tiles, 0, 2);
+                                    bind(e, b_moe_sorted_tok, 0, 3); bind(e, tbuf, toff, 4);
+                                    bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 5);
+                                    bind(e, b_expert_inter, 0, 6);
+                                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                                         indirectBufferOffset:0
+                                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                } else {
+                                    set_pipe(ctx, "quantize_act_int8_blk32_f32");
+                                    e = ctx.compute();
+                                    GemmParams qp{}; qp.M = T; qp.K = moe_latent;
+                                    set_params(e, qp);
+                                    bind(e, b_latent, 0, 1); bind(e, b_moe_act_i8, 0, 2); bind(e, b_moe_act_sc, 0, 3);
+                                    dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
+
+                                    set_pipe(ctx, "moe_grouped_w1_act_nax");
+                                    e = ctx.compute();
+                                    set_params(e, ep);
+                                    bind(e, b_moe_act_i8, 0, 1); bind(e, b_moe_act_sc, 0, 2);
+                                    bind(e, b_moe_tiles, 0, 3); bind(e, b_moe_sorted_tok, 0, 4);
+                                    bind(e, tbuf, toff, 5); bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 6);
+                                    bind(e, b_expert_inter, 0, 7);
+                                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                                         indirectBufferOffset:0
+                                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                }
+                            });
+                            t_moe_w2 += gpu_ms([&](Ctx& ctx) {
+                                MoeExpertParams ep2 = ep;
+                                ep2.pad0 = mw.w2_blob->flags;
+                                if (T <= 8) {
+                                    set_pipe(ctx, "moe_grouped_w2_simt");
+                                    auto e = ctx.compute();
+                                    set_params(e, ep2);
+                                    bind(e, b_expert_inter, 0, 1); bind(e, b_moe_tiles, 0, 2);
+                                    bind(e, b_moe_sorted_slot, 0, 3); bind(e, b_moe_sorted_wt, 0, 4);
+                                    bind(e, tbuf, toff, 5); bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 6);
+                                    bind(e, b_expert_slot_out, 0, 7);
+                                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                                         indirectBufferOffset:0
+                                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                } else {
+                                    set_pipe(ctx, "quantize_act_int8_blk32_f32");
+                                    auto e = ctx.compute();
+                                    GemmParams qp{}; qp.M = T * moe_K; qp.K = moe_inter;
+                                    set_params(e, qp);
+                                    bind(e, b_expert_inter, 0, 1); bind(e, b_moe_act_i8, 0, 2); bind(e, b_moe_act_sc, 0, 3);
+                                    dispatch(e, ceil_div(T * moe_K * ceil_div(moe_inter, 32), 4), 1, 1, 128);
+
+                                    set_pipe(ctx, "moe_grouped_w2_nax");
+                                    e = ctx.compute();
+                                    set_params(e, ep2);
+                                    bind(e, b_moe_act_i8, 0, 1); bind(e, b_moe_act_sc, 0, 2);
+                                    bind(e, b_moe_tiles, 0, 3); bind(e, b_moe_sorted_slot, 0, 4); bind(e, b_moe_sorted_wt, 0, 5);
+                                    bind(e, tbuf, toff, 6); bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 7);
+                                    bind(e, b_expert_slot_out, 0, 8);
+                                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                                         indirectBufferOffset:0
+                                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                }
+
+                                set_pipe(ctx, "moe_experts_w2_sum");
+                                auto e = ctx.compute();
+                                set_params(e, ep2);
+                                bind(e, b_expert_slot_out, 0, 1);
+                                bind(e, b_routed_latent, 0, 2);
+                                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                            });
+                        }
                         t_moe_updown += gpu_ms([&](Ctx& ctx) {
                             enc_rms_f16(ctx, T, moe_latent, mc.norm_eps, b_routed_latent, 0,
                                         mw.expert_norm, b_routed_norm, 0, 0);

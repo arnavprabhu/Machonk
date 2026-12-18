@@ -378,3 +378,35 @@ kernel void quantize_act_int8_blk32(constant GemmParams& p [[buffer(0)]],
         scales[row * uint64_t(Kblocks) + kb] = half(scale);
     }
 }
+
+kernel void quantize_act_int8_blk32_f32(constant GemmParams& p [[buffer(0)]],
+                                        device const half* x [[buffer(1)]],
+                                        device int8_t* q [[buffer(2)]],
+                                        device float* scales [[buffer(3)]],
+                                        uint tgid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint Kblocks = (p.K + 31u) / 32u;
+    uint64_t total_blocks = uint64_t(p.M) * uint64_t(Kblocks);
+    uint64_t block_id = uint64_t(tgid) * 4ull + uint64_t(warp);
+    if (block_id >= total_blocks) return;
+    uint64_t row = block_id / uint64_t(Kblocks);
+    uint64_t kb = block_id % uint64_t(Kblocks);
+    uint64_t k = kb * 32ull + uint64_t(lane);
+    uint64_t idx = row * uint64_t(p.K) + k;
+    float v = (k < uint64_t(p.K)) ? float(x[idx]) : 0.0f;
+    float amax = simd_max(abs(v));
+    float scale = amax / 127.0f;
+    if (k < uint64_t(p.K)) {
+        float qv = 0.0f;
+        if (amax > 0.0f) {
+            qv = rint(v * (127.0f / amax));
+            qv = clamp(qv, -127.0f, 127.0f);
+        }
+        q[idx] = int8_t(int(qv));
+    }
+    if (lane == 0u) {
+        scales[row * uint64_t(Kblocks) + kb] = scale;
+    }
+}

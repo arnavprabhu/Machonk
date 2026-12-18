@@ -542,3 +542,676 @@ kernel void moe_experts_w2_reduce(constant MoeExpertParams& p [[buffer(0)]],
         routed_latent[uint64_t(t) * N + n] = half(total);
     }
 }
+
+// ============================================================================
+// Token-Grouped MoE Kernels (T >= 2: Prefill & MTP Verify)
+// Emits compact work-tiles + indirect dispatch arguments:
+//   - T <= 8 (MTP verify): pure register-lean SIMT kernels over ONLY active experts
+//   - T > 8  (Prefill):    pure double-buffered Metal 4 NAX 32x128x32 INT8xINT8
+//                          (1 warp = 1 exact 32-row .mchk tile, 1 barrier/K-tile!)
+// ============================================================================
+
+// Single-TG counting sort + prefix sum + compact work-tile emitter (E <= 512).
+// Uses MoeExpertParams: T, latent_dim, inter_dim, top_k, pad0 = num_experts.
+// Grid: (1, 1, 1), threads = 256.
+kernel void moe_group_sort(constant MoeExpertParams& p [[buffer(0)]],
+                           device const int32_t* topk_ids [[buffer(1)]],
+                           device const float* topk_weights [[buffer(2)]],
+                           device uint4* tiles [[buffer(3)]],
+                           device uint32_t* sorted_tok_idx [[buffer(4)]],
+                           device uint32_t* sorted_slot_idx [[buffer(5)]],
+                           device float* sorted_weights [[buffer(6)]],
+                           device uint32_t* indirect_w1 [[buffer(7)]],
+                           device uint32_t* indirect_w2 [[buffer(8)]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint kMaxE = 512u;
+    threadgroup atomic_uint sm_cnt[kMaxE];
+    threadgroup uint sm_off[kMaxE + 1u];
+    threadgroup uint sm_wsum[8];
+
+    uint E = p.pad0;
+    uint K = p.top_k;
+    uint total = p.T * K;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+
+    atomic_store_explicit(&sm_cnt[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&sm_cnt[tid + 256u], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total; i += 256u) {
+        int32_t e = topk_ids[i];
+        if (e >= 0 && uint(e) < E) {
+            atomic_fetch_add_explicit(&sm_cnt[uint(e)], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint e0 = 2u * tid;
+    uint e1 = e0 + 1u;
+    uint c0 = (e0 < E) ? atomic_load_explicit(&sm_cnt[e0], memory_order_relaxed) : 0u;
+    uint c1 = (e1 < E) ? atomic_load_explicit(&sm_cnt[e1], memory_order_relaxed) : 0u;
+    uint pair = c0 + c1;
+    uint p_excl = simd_prefix_exclusive_sum(pair);
+    if (lane == 31u) sm_wsum[warp] = p_excl + pair;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint w = 0u; w < 8u; ++w) {
+            uint v = sm_wsum[w];
+            sm_wsum[w] = acc;
+            acc += v;
+        }
+        sm_off[E] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint base = sm_wsum[warp] + p_excl;
+    if (e0 < E) {
+        sm_off[e0] = base;
+        atomic_store_explicit(&sm_cnt[e0], base, memory_order_relaxed);
+    }
+    if (e1 < E) {
+        sm_off[e1] = base + c0;
+        atomic_store_explicit(&sm_cnt[e1], base + c0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Emit compact M-tiles (<= 8 for small-M SIMT, <= 32 for NAX prefill)
+    uint tile_m = (p.T <= 8u) ? 8u : 32u;
+    uint t0 = (e0 < E && c0 > 0u) ? ((c0 + tile_m - 1u) / tile_m) : 0u;
+    uint t1 = (e1 < E && c1 > 0u) ? ((c1 + tile_m - 1u) / tile_m) : 0u;
+    uint tpair = t0 + t1;
+    uint tp_excl = simd_prefix_exclusive_sum(tpair);
+    if (lane == 31u) sm_wsum[warp] = tp_excl + tpair;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint w = 0u; w < 8u; ++w) {
+            uint v = sm_wsum[w];
+            sm_wsum[w] = acc;
+            acc += v;
+        }
+        uint gx_w1 = (p.T <= 8u) ? ((p.inter_dim + 63u) / 64u) : ((p.inter_dim + 127u) / 128u);
+        uint gx_w2 = (p.T <= 8u) ? ((p.latent_dim + 63u) / 64u) : ((p.latent_dim + 127u) / 128u);
+        indirect_w1[0] = gx_w1;
+        indirect_w1[1] = acc;
+        indirect_w1[2] = 1u;
+        indirect_w2[0] = gx_w2;
+        indirect_w2[1] = acc;
+        indirect_w2[2] = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tbase = sm_wsum[warp] + tp_excl;
+    for (uint k = 0u; k < t0; ++k) {
+        uint off = k * tile_m;
+        uint mc = min(tile_m, c0 - off);
+        tiles[tbase + k] = uint4(e0, base + off, mc, 0u);
+    }
+    for (uint k = 0u; k < t1; ++k) {
+        uint off = k * tile_m;
+        uint mc = min(tile_m, c1 - off);
+        tiles[tbase + t0 + k] = uint4(e1, base + c0 + off, mc, 0u);
+    }
+
+    for (uint i = tid; i < total; i += 256u) {
+        int32_t e = topk_ids[i];
+        if (e >= 0 && uint(e) < E) {
+            uint dst = atomic_fetch_add_explicit(&sm_cnt[uint(e)], 1u, memory_order_relaxed);
+            sorted_tok_idx[dst] = i / K;
+            sorted_slot_idx[dst] = i;
+            sorted_weights[dst] = topk_weights[i];
+        }
+    }
+}
+
+// Helper: decode 128x32 MXFP4 or MXFP3 weight tile into smB[128*32] int8 + sB[128] float.
+// 128 threads = 4 warps = 4 exact 32-row .mchk tiles! 1 thread = 1 full 32-weight row!
+static inline void moe_decode_tile_128x32(device const uint8_t* blob,
+                                          uint64_t data_off,
+                                          uint64_t scale_off,
+                                          uint dtype,
+                                          uint scale_flags,
+                                          uint n0, uint N, uint kt, uint Ktiles,
+                                          uint tid,
+                                          const thread int8_t (&lut)[8],
+                                          float lut_scale,
+                                          threadgroup int8_t* smB,
+                                          threadgroup float* sB) {
+    uint gn = n0 + tid;
+    threadgroup char4* dst4 = reinterpret_cast<threadgroup char4*>(smB + tid * 32u);
+    if (gn >= N) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 8u; ++j) dst4[j] = char4(0);
+        sB[tid] = 0.0f;
+        return;
+    }
+
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n_tile = (n0 >> 5u) + warp;
+    uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+
+    if (dtype == MCHK_MXFP4) {
+        uint4 wv = *reinterpret_cast<device const uint4*>(
+            blob + data_off + tile_idx * 512ull + uint64_t(lane) * 16ull);
+        uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma clang loop unroll(full)
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            uint wd = words[wi];
+            dst4[wi * 2u + 0u] = char4(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >>  4u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >>  8u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]);
+            dst4[wi * 2u + 1u] = char4(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >> 20u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >> 24u) & 15u],
+                                       MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]);
+        }
+        sB[tid] = 0.5f * mchk_ue8m0_to_float(blob[scale_off + tile_idx * 32ull + uint64_t(lane)]);
+    } else {
+        device const uint8_t* tile = blob + data_off + tile_idx * 384ull;
+        uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+        uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+        #pragma clang loop unroll(full)
+        for (uint q = 0u; q < 4u; ++q) {
+            uint kk = q * 4u;
+            dst4[q] = char4(
+                lut[(((hi >> (kk + 0u)) & 1u) << 2u) | ((lo.x >> ((kk + 0u) * 2u)) & 3u)],
+                lut[(((hi >> (kk + 1u)) & 1u) << 2u) | ((lo.x >> ((kk + 1u) * 2u)) & 3u)],
+                lut[(((hi >> (kk + 2u)) & 1u) << 2u) | ((lo.x >> ((kk + 2u) * 2u)) & 3u)],
+                lut[(((hi >> (kk + 3u)) & 1u) << 2u) | ((lo.x >> ((kk + 3u) * 2u)) & 3u)]
+            );
+        }
+        #pragma clang loop unroll(full)
+        for (uint q = 0u; q < 4u; ++q) {
+            uint kk = q * 4u;
+            uint hk = 16u + kk;
+            dst4[4u + q] = char4(
+                lut[(((hi >> (hk + 0u)) & 1u) << 2u) | ((lo.y >> ((kk + 0u) * 2u)) & 3u)],
+                lut[(((hi >> (hk + 1u)) & 1u) << 2u) | ((lo.y >> ((kk + 1u) * 2u)) & 3u)],
+                lut[(((hi >> (hk + 2u)) & 1u) << 2u) | ((lo.y >> ((kk + 2u) * 2u)) & 3u)],
+                lut[(((hi >> (hk + 3u)) & 1u) << 2u) | ((lo.y >> ((kk + 3u) * 2u)) & 3u)]
+            );
+        }
+        sB[tid] = lut_scale * mchk_weight_scale(blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PURE SIMT Grouped W1 + clamped_relu2 (T <= 8 MTP Verify, indirect dispatch)
+// Grid: (ceil(inter_dim/64), num_tiles, 1), threads = 128
+// ---------------------------------------------------------------------------
+kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
+                                device const half* latent_f16 [[buffer(1)]],
+                                device const uint4* tiles [[buffer(2)]],
+                                device const uint32_t* sorted_tok_idx [[buffer(3)]],
+                                device const MchkExpertEntry* table [[buffer(4)]],
+                                device const uint8_t* w1_blob [[buffer(5)]],
+                                device half* inter_grouped [[buffer(6)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    uint4 tile_info = tiles[tgid.y];
+    uint e = tile_info.x;
+    uint start = tile_info.y;
+    uint m_tot = tile_info.z;
+
+    threadgroup uint sm_tok[8];
+    threadgroup float sm_red[2 * 2 * 32];
+    if (tid < m_tot) sm_tok[tid] = sorted_tok_idx[start + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint K = p.latent_dim;
+    uint N = p.inter_dim;
+    uint Ktiles = (K + 31u) / 32u;
+    uint scale_flags = p.pad0;
+
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint half_tg = warp >> 1u;
+    uint k_sub = warp & 1u;
+    uint n_tile = tgid.x * 2u + half_tg;
+    uint n = n_tile * 32u + lane;
+    bool valid_n = (n < N);
+
+    MchkExpertEntry entry = table[e];
+    uint dtype = entry.w1_dtype;
+    uint64_t data_off = entry.w1_data_offset;
+    uint64_t scale_off = entry.w1_scale_offset;
+
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint mi = 0u; mi < 8u; ++mi) acc[mi] = 0.0f;
+
+    if (valid_n) {
+        if (dtype == MCHK_MXFP4) {
+            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                uint4 wv = *reinterpret_cast<device const uint4*>(
+                    w1_blob + data_off + tile_idx * 512ull + uint64_t(lane) * 16ull);
+                uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+                float sc = 0.5f * mchk_ue8m0_to_float(w1_blob[scale_off + tile_idx * 32ull + uint64_t(lane)]);
+                uint k0 = kt * 32u;
+                for (uint mi = 0u; mi < m_tot; ++mi) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(latent_f16 + uint64_t(sm_tok[mi]) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint wd = words[wi];
+                        half4 a0 = ap[2u * wi + 0u];
+                        half4 a1 = ap[2u * wi + 1u];
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u]), float(a0.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  4u) & 15u]), float(a0.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  8u) & 15u]), float(a0.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]), float(a0.w), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u]), float(a1.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 20u) & 15u]), float(a1.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 24u) & 15u]), float(a1.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]), float(a1.w), d);
+                    }
+                    acc[mi] = fma(d, sc, acc[mi]);
+                }
+            }
+        } else {
+            float lut_f[8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w1_lut[i]);
+            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                device const uint8_t* tile = w1_blob + data_off + tile_idx * 384ull;
+                uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+                uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+                float sc = p.w1_lut_scale *
+                           mchk_weight_scale(w1_blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
+                uint k0 = kt * 32u;
+                for (uint mi = 0u; mi < m_tot; ++mi) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(latent_f16 + uint64_t(sm_tok[mi]) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[q];
+                        uint kk = q * 4u;
+                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[4u + q];
+                        uint kk = q * 4u;
+                        uint hk = 16u + kk;
+                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    acc[mi] = fma(d, sc, acc[mi]);
+                }
+            }
+        }
+    }
+    for (uint mi = 0u; mi < m_tot; ++mi) {
+        sm_red[(half_tg * 2u + k_sub) * 32u + lane] = acc[mi];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_sub == 0u && valid_n) {
+            float tot = sm_red[(half_tg * 2u + 0u) * 32u + lane]
+                      + sm_red[(half_tg * 2u + 1u) * 32u + lane];
+            inter_grouped[uint64_t(start + mi) * N + n] = half(mchk_clamped_relu2(tot, p.clamp_scale));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PURE SIMT Grouped W2 + weighted scatter (T <= 8 MTP Verify, indirect dispatch)
+// Grid: (ceil(latent_dim/64), num_tiles, 1), threads = 128
+// ---------------------------------------------------------------------------
+kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
+                                device const half* inter_grouped_f16 [[buffer(1)]],
+                                device const uint4* tiles [[buffer(2)]],
+                                device const uint32_t* sorted_slot_idx [[buffer(3)]],
+                                device const float* sorted_weights [[buffer(4)]],
+                                device const MchkExpertEntry* table [[buffer(5)]],
+                                device const uint8_t* w2_blob [[buffer(6)]],
+                                device float* slot_out [[buffer(7)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    uint4 tile_info = tiles[tgid.y];
+    uint e = tile_info.x;
+    uint start = tile_info.y;
+    uint m_tot = tile_info.z;
+
+    threadgroup uint sm_slot[8];
+    threadgroup float sm_wt[8];
+    threadgroup float sm_red[2 * 2 * 32];
+    if (tid < m_tot) {
+        sm_slot[tid] = sorted_slot_idx[start + tid];
+        sm_wt[tid] = sorted_weights[start + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint K = p.inter_dim;
+    uint N = p.latent_dim;
+    uint Ktiles = (K + 31u) / 32u;
+    uint scale_flags = p.pad0;
+
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint half_tg = warp >> 1u;
+    uint k_sub = warp & 1u;
+    uint n_tile = tgid.x * 2u + half_tg;
+    uint n = n_tile * 32u + lane;
+    bool valid_n = (n < N);
+
+    MchkExpertEntry entry = table[e];
+    uint dtype = entry.w2_dtype;
+    uint64_t data_off = entry.w2_data_offset;
+    uint64_t scale_off = entry.w2_scale_offset;
+
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint mi = 0u; mi < 8u; ++mi) acc[mi] = 0.0f;
+
+    if (valid_n) {
+        if (dtype == MCHK_MXFP4) {
+            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                uint4 wv = *reinterpret_cast<device const uint4*>(
+                    w2_blob + data_off + tile_idx * 512ull + uint64_t(lane) * 16ull);
+                uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+                float sc = 0.5f * mchk_ue8m0_to_float(w2_blob[scale_off + tile_idx * 32ull + uint64_t(lane)]);
+                uint k0 = kt * 32u;
+                for (uint mi = 0u; mi < m_tot; ++mi) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(
+                        inter_grouped_f16 + uint64_t(start + mi) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint wd = words[wi];
+                        half4 a0 = ap[2u * wi + 0u];
+                        half4 a1 = ap[2u * wi + 1u];
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u]), float(a0.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  4u) & 15u]), float(a0.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  8u) & 15u]), float(a0.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]), float(a0.w), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u]), float(a1.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 20u) & 15u]), float(a1.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 24u) & 15u]), float(a1.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]), float(a1.w), d);
+                    }
+                    acc[mi] = fma(d, sc, acc[mi]);
+                }
+            }
+        } else {
+            float lut_f[8];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w2_lut[i]);
+            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                device const uint8_t* tile = w2_blob + data_off + tile_idx * 384ull;
+                uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+                uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+                float sc = p.w2_lut_scale *
+                           mchk_weight_scale(w2_blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
+                uint k0 = kt * 32u;
+                for (uint mi = 0u; mi < m_tot; ++mi) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(
+                        inter_grouped_f16 + uint64_t(start + mi) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[q];
+                        uint kk = q * 4u;
+                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[4u + q];
+                        uint kk = q * 4u;
+                        uint hk = 16u + kk;
+                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    acc[mi] = fma(d, sc, acc[mi]);
+                }
+            }
+        }
+    }
+    for (uint mi = 0u; mi < m_tot; ++mi) {
+        sm_red[(half_tg * 2u + k_sub) * 32u + lane] = acc[mi];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_sub == 0u && valid_n) {
+            float tot = sm_red[(half_tg * 2u + 0u) * 32u + lane]
+                      + sm_red[(half_tg * 2u + 1u) * 32u + lane];
+            slot_out[uint64_t(sm_slot[mi]) * N + n] = tot * sm_wt[mi];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PURE DOUBLE-BUFFERED NAX 32x128x32 INT8xINT8 Grouped W1 (Prefill T > 8)
+// 1 warp = 1 exact 32-row .mchk tile, 1 barrier per K-tile, indirect dispatch!
+// Grid: (ceil(inter_dim/128), num_tiles, 1), threads = 128
+// ---------------------------------------------------------------------------
+kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
+                                   device const int8_t* latent_i8 [[buffer(1)]],
+                                   device const float* latent_sc [[buffer(2)]],
+                                   device const uint4* tiles [[buffer(3)]],
+                                   device const uint32_t* sorted_tok_idx [[buffer(4)]],
+                                   device const MchkExpertEntry* table [[buffer(5)]],
+                                   device const uint8_t* w1_blob [[buffer(6)]],
+                                   device half* inter_grouped [[buffer(7)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint4 tile_info = tiles[tgid.y];
+    uint e = tile_info.x;
+    uint start = tile_info.y;
+    uint m_cnt = tile_info.z;
+
+    uint K = p.latent_dim;
+    uint N = p.inter_dim;
+    uint n0 = tgid.x * 128u;
+    uint Ktiles = (K + 31u) / 32u;
+    uint scale_flags = p.pad0;
+
+    MchkExpertEntry entry = table[e];
+    uint dtype = entry.w1_dtype;
+    uint64_t data_off = entry.w1_data_offset;
+    uint64_t scale_off = entry.w1_scale_offset;
+
+    int8_t lut_local[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) lut_local[i] = p.w1_lut[i];
+
+    threadgroup int8_t smA[2][32 * 32];
+    threadgroup int8_t smB[2][128 * 32];
+    threadgroup float sA[2][32];
+    threadgroup float sB[2][128];
+    threadgroup uint sm_tok[32];
+
+    if (tid < m_cnt) sm_tok[tid] = sorted_tok_idx[start + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA0(smA[0], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA1(smA[1], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB0(smB[0], extents<int32_t, 32, 128>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB1(smB[1], extents<int32_t, 32, 128>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
+
+    uint lm = tid >> 2u;         // 0..31
+    uint kc = (tid & 3u) * 8u;   // 0, 8, 16, 24
+    uint my_tok = (lm < m_cnt) ? sm_tok[lm] : 0u;
+
+    for (uint kt = 0u; kt < Ktiles; ++kt) {
+        uint buf = kt & 1u;
+        if (lm < m_cnt) {
+            uint2 av = *reinterpret_cast<device const uint2*>(
+                latent_i8 + uint64_t(my_tok) * K + kt * 32u + kc);
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = av;
+            if ((tid & 3u) == 0u) sA[buf][lm] = latent_sc[uint64_t(my_tok) * Ktiles + kt];
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
+            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
+        }
+        moe_decode_tile_128x32(w1_blob, data_off, scale_off, dtype, scale_flags,
+                               n0, N, kt, Ktiles, tid, lut_local, p.w1_lut_scale,
+                               smB[buf], sB[buf]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (buf == 0u) op.run(tA0, tB0, cT);
+        else           op.run(tA1, tB1, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                acc[i] = fma(float(cT[i]), sA[buf][uint(idx[1])] * sB[buf][uint(idx[0])], acc[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint row_m = uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (row_m < m_cnt && gn < N) {
+                inter_grouped[uint64_t(start + row_m) * N + gn] =
+                    half(mchk_clamped_relu2(acc[i], p.clamp_scale));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PURE DOUBLE-BUFFERED NAX 32x128x32 INT8xINT8 Grouped W2 (Prefill T > 8)
+// 1 warp = 1 exact 32-row .mchk tile, 1 barrier per K-tile, indirect dispatch!
+// Grid: (ceil(latent_dim/128), num_tiles, 1), threads = 128
+// ---------------------------------------------------------------------------
+kernel void moe_grouped_w2_nax(constant MoeExpertParams& p [[buffer(0)]],
+                               device const int8_t* inter_grouped_i8 [[buffer(1)]],
+                               device const float* inter_grouped_sc [[buffer(2)]],
+                               device const uint4* tiles [[buffer(3)]],
+                               device const uint32_t* sorted_slot_idx [[buffer(4)]],
+                               device const float* sorted_weights [[buffer(5)]],
+                               device const MchkExpertEntry* table [[buffer(6)]],
+                               device const uint8_t* w2_blob [[buffer(7)]],
+                               device float* slot_out [[buffer(8)]],
+                               uint2 tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    uint4 tile_info = tiles[tgid.y];
+    uint e = tile_info.x;
+    uint start = tile_info.y;
+    uint m_cnt = tile_info.z;
+
+    uint K = p.inter_dim;
+    uint N = p.latent_dim;
+    uint n0 = tgid.x * 128u;
+    uint Ktiles = (K + 31u) / 32u;
+    uint scale_flags = p.pad0;
+
+    MchkExpertEntry entry = table[e];
+    uint dtype = entry.w2_dtype;
+    uint64_t data_off = entry.w2_data_offset;
+    uint64_t scale_off = entry.w2_scale_offset;
+
+    int8_t lut_local[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) lut_local[i] = p.w2_lut[i];
+
+    threadgroup int8_t smA[2][32 * 32];
+    threadgroup int8_t smB[2][128 * 32];
+    threadgroup float sA[2][32];
+    threadgroup float sB[2][128];
+    threadgroup uint sm_slot[32];
+    threadgroup float sm_wt[32];
+
+    if (tid < m_cnt) {
+        sm_slot[tid] = sorted_slot_idx[start + tid];
+        sm_wt[tid] = sorted_weights[start + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA0(smA[0], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 32>, tensor_inline>
+        tA1(smA[1], extents<int32_t, 32, 32>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB0(smB[0], extents<int32_t, 32, 128>());
+    tensor<threadgroup int8_t, extents<int32_t, 32, 128>, tensor_inline>
+        tB1(smB[1], extents<int32_t, 32, 128>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), int32_t>();
+
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) acc[i] = 0.0f;
+
+    uint lm = tid >> 2u;
+    uint kc = (tid & 3u) * 8u;
+    uint my_g = start + lm;
+
+    for (uint kt = 0u; kt < Ktiles; ++kt) {
+        uint buf = kt & 1u;
+        if (lm < m_cnt) {
+            uint2 av = *reinterpret_cast<device const uint2*>(
+                inter_grouped_i8 + uint64_t(my_g) * K + kt * 32u + kc);
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = av;
+            if ((tid & 3u) == 0u) sA[buf][lm] = inter_grouped_sc[uint64_t(my_g) * Ktiles + kt];
+        } else {
+            *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
+            if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
+        }
+        moe_decode_tile_128x32(w2_blob, data_off, scale_off, dtype, scale_flags,
+                               n0, N, kt, Ktiles, tid, lut_local, p.w2_lut_scale,
+                               smB[buf], sB[buf]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (buf == 0u) op.run(tA0, tB0, cT);
+        else           op.run(tA1, tB1, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                acc[i] = fma(float(cT[i]), sA[buf][uint(idx[1])] * sB[buf][uint(idx[0])], acc[i]);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint row_m = uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
+            if (row_m < m_cnt && gn < N) {
+                slot_out[uint64_t(sm_slot[row_m]) * N + gn] = acc[i] * sm_wt[row_m];
+            }
+        }
+    }
+}
