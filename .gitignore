@@ -1,0 +1,14 @@
+checkpoints/
+models/
+build/
+.venv/
+.hf_cache/
+ref/
+*.bin
+*.mchk
+*.safetensors
+*.metallib
+*.air
+__pycache__/
+*.pyc
+.DS_Store
