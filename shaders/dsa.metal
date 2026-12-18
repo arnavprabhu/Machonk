@@ -1422,7 +1422,10 @@ kernel void dsa_indexer_scores_nax_paged(constant DsaPagedParams& p [[buffer(0)]
 }
 
 // Paged Small-M Indexer Scores (T <= 8, single-slot OR continuous-batch is_batch=1!)
-// Grid: (ceil(total_len/8), T, 1), threads = 256 (8 warps = 8 keys/TG, 0 barriers!)
+// 1 TG = 1 FULL 64-token physical page (8 warps x 8 keys/warp):
+//   - 1 page-table lookup per 64 keys (64x fewer PT reads!)
+//   - q_idx[0..3] and w_proj[0..3] register-staged ONCE per thread (8x fewer device loads!)
+// Grid: (ceil(total_len/64), T, 1), threads = 256 (0 barriers!)
 kernel void dsa_indexer_scores_smallm_paged(constant DsaPagedParams& p [[buffer(0)]],
                                             device const half* q_idx [[buffer(1)]],
                                             device const half* k_idx_cache [[buffer(2)]],
@@ -1440,26 +1443,68 @@ kernel void dsa_indexer_scores_smallm_paged(constant DsaPagedParams& p [[buffer(
     uint count = lpos + 1u;
     if (count <= p.topk) return;
 
+    uint lpage = tgid.x;
+    uint j0 = lpage << 6u;
+    if (j0 >= count) return;
+
+    int32_t ppage = page_table[uint64_t(slot) * uint64_t(p.pt_stride) + uint64_t(lpage)];
+    uint64_t phys_j0 = uint64_t(uint32_t(ppage)) << 6u;
+
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
-    uint j = tgid.x * 8u + warp;
-    if (j >= count) return;
-
-    uint64_t pj = mchk_paged_phys_pos(page_table, p.pt_stride, slot, j);
-    float4 kv = float4(*reinterpret_cast<device const half4*>(k_idx_cache + pj * 128ull + lane * 4u));
     uint n_heads = p.num_heads;
     uint64_t q_row = uint64_t(t) * uint64_t(n_heads) * 128ull;
-    float total = 0.0f;
-    for (uint h = 0u; h < n_heads; ++h) {
-        float4 qv = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + uint64_t(h) * 128ull + lane * 4u));
-        float d = simd_sum(dot(qv, kv));
-        if (lane == 0u) {
-            float wh = w_proj[uint64_t(t) * n_heads + h] * p.scale;
-            total = fma(wh, max(0.0f, d), total);
+    uint64_t score_row = uint64_t(t) * uint64_t(p.total_len);
+
+    if (n_heads == 4u) {
+        float4 q0 = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + 0ull * 128ull + lane * 4u));
+        float4 q1 = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + 1ull * 128ull + lane * 4u));
+        float4 q2 = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + 2ull * 128ull + lane * 4u));
+        float4 q3 = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + 3ull * 128ull + lane * 4u));
+        float w0 = w_proj[uint64_t(t) * 4ull + 0ull] * p.scale;
+        float w1 = w_proj[uint64_t(t) * 4ull + 1ull] * p.scale;
+        float w2 = w_proj[uint64_t(t) * 4ull + 2ull] * p.scale;
+        float w3 = w_proj[uint64_t(t) * 4ull + 3ull] * p.scale;
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 8u; ++r) {
+            uint loc = r * 8u + warp;
+            uint j = j0 + loc;
+            if (j < count) {
+                float4 kv = float4(*reinterpret_cast<device const half4*>(
+                    k_idx_cache + (phys_j0 + uint64_t(loc)) * 128ull + lane * 4u));
+                float d0 = simd_sum(dot(q0, kv));
+                float d1 = simd_sum(dot(q1, kv));
+                float d2 = simd_sum(dot(q2, kv));
+                float d3 = simd_sum(dot(q3, kv));
+                if (lane == 0u) {
+                    float total = fma(w3, max(0.0f, d3),
+                                  fma(w2, max(0.0f, d2),
+                                  fma(w1, max(0.0f, d1), w0 * max(0.0f, d0))));
+                    scores[score_row + uint64_t(j)] = mchk_float_to_ordered_bf16(total);
+                }
+            }
         }
+        return;
     }
-    if (lane == 0u) {
-        scores[uint64_t(t) * uint64_t(p.total_len) + uint64_t(j)] = mchk_float_to_ordered_bf16(total);
+
+    for (uint r = 0u; r < 8u; ++r) {
+        uint loc = r * 8u + warp;
+        uint j = j0 + loc;
+        if (j >= count) break;
+        float4 kv = float4(*reinterpret_cast<device const half4*>(
+            k_idx_cache + (phys_j0 + uint64_t(loc)) * 128ull + lane * 4u));
+        float total = 0.0f;
+        for (uint h = 0u; h < n_heads; ++h) {
+            float4 qv = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + uint64_t(h) * 128ull + lane * 4u));
+            float d = simd_sum(dot(qv, kv));
+            if (lane == 0u) {
+                float wh = w_proj[uint64_t(t) * n_heads + h] * p.scale;
+                total = fma(wh, max(0.0f, d), total);
+            }
+        }
+        if (lane == 0u) {
+            scores[score_row + uint64_t(j)] = mchk_float_to_ordered_bf16(total);
+        }
     }
 }
 
@@ -1537,6 +1582,197 @@ kernel void dsa_indexer_radix_topk_paged(constant DsaPagedParams& p [[buffer(0)]
             if ((k >> 8u) == b1 && (k & 255u) == b2) {
                 uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
                 if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Multi-TG Parallel Split-K 2-Pass Radix Top-K for Long Context (256K - 1M)
+// Saturates all 20 M5 Pro GPU cores when T <= 8 and total_len > 16384!
+// meta[t*4 + 0] = b1, meta[t*4 + 1] = b2, meta[t*4 + 2] = atomic out_cnt
+// ============================================================================
+kernel void dsa_radix_hist1_paged(constant DsaPagedParams& p [[buffer(0)]],
+                                  device const uint16_t* scores [[buffer(1)]],
+                                  device uint32_t* part_hist [[buffer(2)]],
+                                  device const uint32_t* batch_pos [[buffer(3)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    uint s = tgid.x;
+    uint t = tgid.y;
+    uint NS = p.num_splits;
+    if (s >= NS || t >= p.T) return;
+    uint lpos = (p.is_batch != 0u) ? batch_pos[t] : (p.seq_offset + t);
+    uint count = lpos + 1u;
+    uint64_t hbase = (uint64_t(t) * uint64_t(NS) + uint64_t(s)) * 256ull;
+    if (count <= p.topk) {
+        part_hist[hbase + uint64_t(tid)] = 0u;
+        return;
+    }
+
+    threadgroup atomic_uint sm_hist[256];
+    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint chunk = (count + NS - 1u) / NS;
+    uint j_start = s * chunk;
+    uint j_end = min(count, j_start + chunk);
+    uint64_t row = uint64_t(t) * uint64_t(p.total_len);
+    for (uint j = j_start + tid; j < j_end; j += 256u) {
+        uint h1 = uint(scores[row + uint64_t(j)]) >> 8u;
+        atomic_fetch_add_explicit(&sm_hist[h1], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    part_hist[hbase + uint64_t(tid)] = atomic_load_explicit(&sm_hist[tid], memory_order_relaxed);
+}
+
+kernel void dsa_radix_reduce_bin1(constant DsaPagedParams& p [[buffer(0)]],
+                                  device const uint32_t* part_hist [[buffer(1)]],
+                                  device uint32_t* meta [[buffer(2)]],
+                                  device int32_t* topk_indices [[buffer(3)]],
+                                  device const uint32_t* batch_pos [[buffer(4)]],
+                                  uint t [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    if (t >= p.T) return;
+    uint lpos = (p.is_batch != 0u) ? batch_pos[t] : (p.seq_offset + t);
+    uint count = lpos + 1u;
+    if (count <= p.topk) {
+        uint64_t out_row = uint64_t(t) * uint64_t(p.topk);
+        for (uint r = tid; r < p.topk; r += 256u) {
+            topk_indices[out_row + uint64_t(r)] = (r < count) ? int32_t(r) : int32_t(-1);
+        }
+        if (tid == 0u) {
+            meta[t * 4u + 0u] = 256u;
+            meta[t * 4u + 1u] = 256u;
+            meta[t * 4u + 2u] = p.topk;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint sm_hist[256];
+    threadgroup uint sm_wsum[8];
+    threadgroup uint sm_found;
+    uint NS = p.num_splits;
+    uint sum = 0u;
+    uint64_t tbase = uint64_t(t) * uint64_t(NS) * 256ull;
+    for (uint s = 0u; s < NS; ++s) {
+        sum += part_hist[tbase + uint64_t(s) * 256ull + uint64_t(tid)];
+    }
+    atomic_store_explicit(&sm_hist[tid], sum, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint b1 = radix256_find_threshold_bin(sm_hist, sm_wsum, sm_found, p.topk, tid);
+    if (tid == 0u) {
+        meta[t * 4u + 0u] = b1;
+        meta[t * 4u + 1u] = 0u;
+        meta[t * 4u + 2u] = 0u;
+    }
+}
+
+kernel void dsa_radix_emit1_hist2_paged(constant DsaPagedParams& p [[buffer(0)]],
+                                        device const uint16_t* scores [[buffer(1)]],
+                                        device uint32_t* part_hist [[buffer(2)]],
+                                        device atomic_uint* meta [[buffer(3)]],
+                                        device int32_t* topk_indices [[buffer(4)]],
+                                        device const uint32_t* batch_pos [[buffer(5)]],
+                                        uint2 tgid [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    uint s = tgid.x;
+    uint t = tgid.y;
+    uint NS = p.num_splits;
+    if (s >= NS || t >= p.T) return;
+    uint lpos = (p.is_batch != 0u) ? batch_pos[t] : (p.seq_offset + t);
+    uint count = lpos + 1u;
+    uint64_t hbase = (uint64_t(t) * uint64_t(NS) + uint64_t(s)) * 256ull;
+    if (count <= p.topk) {
+        part_hist[hbase + uint64_t(tid)] = 0u;
+        return;
+    }
+    uint b1 = atomic_load_explicit(&meta[t * 4u + 0u], memory_order_relaxed);
+
+    threadgroup atomic_uint sm_hist[256];
+    atomic_store_explicit(&sm_hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint chunk = (count + NS - 1u) / NS;
+    uint j_start = s * chunk;
+    uint j_end = min(count, j_start + chunk);
+    uint64_t row = uint64_t(t) * uint64_t(p.total_len);
+    uint64_t out_row = uint64_t(t) * uint64_t(p.topk);
+    for (uint j = j_start + tid; j < j_end; j += 256u) {
+        uint k = uint(scores[row + uint64_t(j)]);
+        uint h1 = k >> 8u;
+        if (h1 > b1) {
+            uint pos = atomic_fetch_add_explicit(&meta[t * 4u + 2u], 1u, memory_order_relaxed);
+            if (pos < p.topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
+        } else if (h1 == b1) {
+            atomic_fetch_add_explicit(&sm_hist[k & 255u], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    part_hist[hbase + uint64_t(tid)] = atomic_load_explicit(&sm_hist[tid], memory_order_relaxed);
+}
+
+kernel void dsa_radix_reduce_bin2(constant DsaPagedParams& p [[buffer(0)]],
+                                  device const uint32_t* part_hist [[buffer(1)]],
+                                  device uint32_t* meta [[buffer(2)]],
+                                  uint t [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    if (t >= p.T) return;
+    uint emitted = meta[t * 4u + 2u];
+    if (emitted >= p.topk) {
+        if (tid == 0u) meta[t * 4u + 1u] = 256u;
+        return;
+    }
+    uint rem = p.topk - emitted;
+    threadgroup atomic_uint sm_hist[256];
+    threadgroup uint sm_wsum[8];
+    threadgroup uint sm_found;
+    uint NS = p.num_splits;
+    uint sum = 0u;
+    uint64_t tbase = uint64_t(t) * uint64_t(NS) * 256ull;
+    for (uint s = 0u; s < NS; ++s) {
+        sum += part_hist[tbase + uint64_t(s) * 256ull + uint64_t(tid)];
+    }
+    atomic_store_explicit(&sm_hist[tid], sum, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint b2 = radix256_find_threshold_bin(sm_hist, sm_wsum, sm_found, rem, tid);
+    if (tid == 0u) meta[t * 4u + 1u] = b2;
+}
+
+kernel void dsa_radix_emit2_paged(constant DsaPagedParams& p [[buffer(0)]],
+                                  device const uint16_t* scores [[buffer(1)]],
+                                  device atomic_uint* meta [[buffer(2)]],
+                                  device int32_t* topk_indices [[buffer(3)]],
+                                  device const uint32_t* batch_pos [[buffer(4)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    uint s = tgid.x;
+    uint t = tgid.y;
+    uint NS = p.num_splits;
+    if (s >= NS || t >= p.T) return;
+    if (atomic_load_explicit(&meta[t * 4u + 2u], memory_order_relaxed) >= p.topk) return;
+    uint lpos = (p.is_batch != 0u) ? batch_pos[t] : (p.seq_offset + t);
+    uint count = lpos + 1u;
+    if (count <= p.topk) return;
+
+    uint b1 = atomic_load_explicit(&meta[t * 4u + 0u], memory_order_relaxed);
+    uint b2 = atomic_load_explicit(&meta[t * 4u + 1u], memory_order_relaxed);
+    if (b1 > 255u || b2 > 255u) return;
+
+    uint chunk = (count + NS - 1u) / NS;
+    uint j_start = s * chunk;
+    uint j_end = min(count, j_start + chunk);
+    uint64_t row = uint64_t(t) * uint64_t(p.total_len);
+    uint64_t out_row = uint64_t(t) * uint64_t(p.topk);
+    bool emit_eq = (p.use_sparse != 0u);
+    for (uint j = j_start + tid; j < j_end; j += 256u) {
+        uint k = uint(scores[row + uint64_t(j)]);
+        if ((k >> 8u) == b1) {
+            uint lo = k & 255u;
+            bool match = emit_eq ? (lo == b2) : (lo > b2);
+            if (match) {
+                uint pos = atomic_fetch_add_explicit(&meta[t * 4u + 2u], 1u, memory_order_relaxed);
+                if (pos < p.topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
             }
         }
     }

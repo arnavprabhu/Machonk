@@ -1066,6 +1066,8 @@ struct Engine::Impl {
     id<MTLBuffer> b_dsa_attn_out = nil;
     id<MTLBuffer> b_dsa_topk = nil;
     id<MTLBuffer> b_dsa_idx_scores = nil;
+    id<MTLBuffer> b_dsa_radix_hist = nil;
+    id<MTLBuffer> b_dsa_radix_meta = nil;
     size_t dsa_idx_scores_cap = 0;
     id<MTLBuffer> b_dsa_split_out = nil;
     id<MTLBuffer> b_dsa_split_m = nil;
@@ -2333,12 +2335,76 @@ struct Engine::Impl {
                         bind(e, b_dsa_idx_scores, 0, 4);
                         dispatch(e, ceil_div(total_len, 8), T_sub, 1, 256);
                     }
-                    set_pipe(ctx, "dsa_indexer_radix_topk");
-                    id<MTLComputeCommandEncoder> e = ctx.compute();
-                    set_params(e, ip_sub);
-                    bind(e, b_dsa_idx_scores, 0, 1);
-                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
-                    dispatch(e, T_sub, 1, 1, 256);
+                    if (T_sub <= 8 && total_len > 16384 && b_dsa_radix_hist != nil) {
+                        const uint32_t RS = 64u;
+                        DsaPagedParams rp = {};
+                        rp.T = T_sub;
+                        rp.seq_offset = (uint32_t)seq_offset + t0;
+                        rp.total_len = total_len;
+                        rp.topk = dsa_topk;
+                        rp.num_splits = RS;
+                        rp.is_batch = 0u;
+                        set_pipe(ctx, "dsa_radix_hist1_paged");
+                        id<MTLComputeCommandEncoder> e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_idx_scores, 0, 1);
+                        bind(e, b_dsa_radix_hist, 0, 2);
+                        bind(e, b_batch_pos, 0, 3);
+                        dispatch(e, RS, T_sub, 1, 256);
+
+                        set_pipe(ctx, "dsa_radix_reduce_bin1");
+                        e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_radix_hist, 0, 1);
+                        bind(e, b_dsa_radix_meta, 0, 2);
+                        bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                        bind(e, b_batch_pos, 0, 4);
+                        dispatch(e, T_sub, 1, 1, 256);
+
+                        set_pipe(ctx, "dsa_radix_emit1_hist2_paged");
+                        e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_idx_scores, 0, 1);
+                        bind(e, b_dsa_radix_hist, 0, 2);
+                        bind(e, b_dsa_radix_meta, 0, 3);
+                        bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 4);
+                        bind(e, b_batch_pos, 0, 5);
+                        dispatch(e, RS, T_sub, 1, 256);
+
+                        set_pipe(ctx, "dsa_radix_reduce_bin2");
+                        e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_radix_hist, 0, 1);
+                        bind(e, b_dsa_radix_meta, 0, 2);
+                        dispatch(e, T_sub, 1, 1, 256);
+
+                        rp.use_sparse = 0u;
+                        set_pipe(ctx, "dsa_radix_emit2_paged");
+                        e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_idx_scores, 0, 1);
+                        bind(e, b_dsa_radix_meta, 0, 2);
+                        bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                        bind(e, b_batch_pos, 0, 4);
+                        dispatch(e, RS, T_sub, 1, 256);
+
+                        rp.use_sparse = 1u;
+                        set_pipe(ctx, "dsa_radix_emit2_paged");
+                        e = ctx.compute();
+                        set_params(e, rp);
+                        bind(e, b_dsa_idx_scores, 0, 1);
+                        bind(e, b_dsa_radix_meta, 0, 2);
+                        bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                        bind(e, b_batch_pos, 0, 4);
+                        dispatch(e, RS, T_sub, 1, 256);
+                    } else {
+                        set_pipe(ctx, "dsa_indexer_radix_topk");
+                        id<MTLComputeCommandEncoder> e = ctx.compute();
+                        set_params(e, ip_sub);
+                        bind(e, b_dsa_idx_scores, 0, 1);
+                        bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
+                        dispatch(e, T_sub, 1, 1, 256);
+                    }
                 }
             } else {
                 set_pipe(ctx, "dsa_indexer_topk");
@@ -2648,15 +2714,74 @@ struct Engine::Impl {
                     bind(e, b_page_table, 0, 5);
                     bind(e, b_batch_slots, (NSUInteger)t0 * 4, 6);
                     bind(e, b_batch_pos, (NSUInteger)t0 * 4, 7);
-                    dispatch(e, ceil_div(total_len, 8), T_sub, 1, 256);
+                    dispatch(e, ceil_div(total_len, 64), T_sub, 1, 256);
                 }
-                set_pipe(ctx, "dsa_indexer_radix_topk_paged");
-                id<MTLComputeCommandEncoder> e = ctx.compute();
-                set_params(e, ip_sub);
-                bind(e, b_dsa_idx_scores, 0, 1);
-                bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
-                bind(e, b_batch_pos, (NSUInteger)t0 * 4, 3);
-                dispatch(e, T_sub, 1, 1, 256);
+                if (T_sub <= 8 && total_len > 16384 && b_dsa_radix_hist != nil) {
+                    const uint32_t RS = 64u;
+                    DsaPagedParams rp = ip_sub;
+                    rp.num_splits = RS;
+                    set_pipe(ctx, "dsa_radix_hist1_paged");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_radix_hist, 0, 2);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 3);
+                    dispatch(e, RS, T_sub, 1, 256);
+
+                    set_pipe(ctx, "dsa_radix_reduce_bin1");
+                    e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_radix_hist, 0, 1);
+                    bind(e, b_dsa_radix_meta, 0, 2);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 4);
+                    dispatch(e, T_sub, 1, 1, 256);
+
+                    set_pipe(ctx, "dsa_radix_emit1_hist2_paged");
+                    e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_radix_hist, 0, 2);
+                    bind(e, b_dsa_radix_meta, 0, 3);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 4);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 5);
+                    dispatch(e, RS, T_sub, 1, 256);
+
+                    set_pipe(ctx, "dsa_radix_reduce_bin2");
+                    e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_radix_hist, 0, 1);
+                    bind(e, b_dsa_radix_meta, 0, 2);
+                    dispatch(e, T_sub, 1, 1, 256);
+
+                    rp.use_sparse = 0u;
+                    set_pipe(ctx, "dsa_radix_emit2_paged");
+                    e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_radix_meta, 0, 2);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 4);
+                    dispatch(e, RS, T_sub, 1, 256);
+
+                    rp.use_sparse = 1u;
+                    set_pipe(ctx, "dsa_radix_emit2_paged");
+                    e = ctx.compute();
+                    set_params(e, rp);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_radix_meta, 0, 2);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 3);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 4);
+                    dispatch(e, RS, T_sub, 1, 256);
+                } else {
+                    set_pipe(ctx, "dsa_indexer_radix_topk_paged");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ip_sub);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
+                    bind(e, b_batch_pos, (NSUInteger)t0 * 4, 3);
+                    dispatch(e, T_sub, 1, 1, 256);
+                }
             }
         }
 
@@ -3483,6 +3608,8 @@ struct Engine::Impl {
             "dsa_indexer_k_norm_write", "dsa_indexer_k_norm_write_paged", "dsa_indexer_topk",
             "dsa_indexer_scores_nax", "dsa_indexer_scores_smallm", "dsa_indexer_radix_topk",
             "dsa_indexer_scores_nax_paged", "dsa_indexer_scores_smallm_paged", "dsa_indexer_radix_topk_paged",
+            "dsa_radix_hist1_paged", "dsa_radix_reduce_bin1", "dsa_radix_emit1_hist2_paged",
+            "dsa_radix_reduce_bin2", "dsa_radix_emit2_paged",
             "dsa_sparse_mqa_fwd", "dsa_sparse_mqa_fwd_i8", "dsa_sparse_mqa_nax_i8",
             "dsa_sparse_mqa_nax_paged_f16", "dsa_sparse_mqa_nax_paged_i8",
             "dsa_sparse_mqa_fwd_paged_f16", "dsa_sparse_mqa_fwd_paged_i8",
@@ -3550,6 +3677,8 @@ struct Engine::Impl {
                                  ? std::max<size_t>((size_t)32 * 1024 * 1024, (size_t)cfg.max_seq_len)
                                  : std::max<size_t>((size_t)16 * 1024 * 1024, (size_t)cfg.max_seq_len);
         alloc(b_dsa_idx_scores, "dsa_idx_scores", dsa_idx_scores_cap * 2);
+        alloc(b_dsa_radix_hist, "dsa_radix_hist", (size_t)8 * 64 * 256 * 4);
+        alloc(b_dsa_radix_meta, "dsa_radix_meta", (size_t)8 * 16);
         alloc(b_dsa_split_out, "dsa_split_out", (size_t)8 * dsa_H * 16 * dsa_d * f32);
         alloc(b_dsa_split_m, "dsa_split_m", (size_t)8 * dsa_H * 16 * f32);
         alloc(b_dsa_split_l, "dsa_split_l", (size_t)8 * dsa_H * 16 * f32);
@@ -4054,6 +4183,53 @@ struct Engine::Impl {
     // True Continuous Batching Decode Step (C = 1..4 concurrent agents!)
     // Amortizes ALL dense trunk + LM head reads + shared experts across batch!
     // -----------------------------------------------------------------------
+    bool populate_slot_kv_to(int slot, int target_tokens, std::string* err) {
+        if (slot < 0 || slot >= (int)agent_slots.size() || !agent_slots[(size_t)slot].in_use) {
+            if (err) *err = fmt_str("populate_slot_kv_to: inactive slot %d", slot);
+            return false;
+        }
+        AgentSlot& as = agent_slots[(size_t)slot];
+        int src_pages = (int)as.phys_pages.size();
+        if (src_pages <= 0) {
+            if (err) *err = "populate_slot_kv_to: prefill slot first so real KV pages exist";
+            return false;
+        }
+        if (target_tokens <= as.seq_len) return true;
+        if (!ensure_slot_pages(slot, target_tokens, err)) return false;
+
+        int dst_pages = (int)as.phys_pages.size();
+        const size_t kv_page_bytes = use_int8_kv ? ((size_t)PAGE * dsa_d) : ((size_t)PAGE * dsa_d * 2);
+        const size_t sc_page_bytes = (size_t)PAGE * 8 * 4;
+        const size_t idx_page_bytes = (size_t)PAGE * dsa_didx * 2;
+        int valid_src = std::max(1, as.seq_len / (int)PAGE);
+        for (int lp = src_pages; lp < dst_pages; ++lp) {
+            uint32_t src_pp = as.phys_pages[(size_t)(lp % valid_src)];
+            uint32_t dst_pp = as.phys_pages[(size_t)lp];
+            for (const auto& ds : dsa_states) {
+                if (ds.is_mtp) continue;
+                std::memcpy((uint8_t*)ds.k_cache.contents + (size_t)dst_pp * kv_page_bytes,
+                            (const uint8_t*)ds.k_cache.contents + (size_t)src_pp * kv_page_bytes,
+                            kv_page_bytes);
+                std::memcpy((uint8_t*)ds.v_cache.contents + (size_t)dst_pp * kv_page_bytes,
+                            (const uint8_t*)ds.v_cache.contents + (size_t)src_pp * kv_page_bytes,
+                            kv_page_bytes);
+                if (use_int8_kv && ds.k_scales != nil && ds.v_scales != nil) {
+                    std::memcpy((uint8_t*)ds.k_scales.contents + (size_t)dst_pp * sc_page_bytes,
+                                (const uint8_t*)ds.k_scales.contents + (size_t)src_pp * sc_page_bytes,
+                                sc_page_bytes);
+                    std::memcpy((uint8_t*)ds.v_scales.contents + (size_t)dst_pp * sc_page_bytes,
+                                (const uint8_t*)ds.v_scales.contents + (size_t)src_pp * sc_page_bytes,
+                                sc_page_bytes);
+                }
+                std::memcpy((uint8_t*)ds.k_idx_cache.contents + (size_t)dst_pp * idx_page_bytes,
+                            (const uint8_t*)ds.k_idx_cache.contents + (size_t)src_pp * idx_page_bytes,
+                            idx_page_bytes);
+            }
+        }
+        as.seq_len = target_tokens;
+        return true;
+    }
+
     bool decode_batch(const std::vector<int>& active_slots,
                       const std::vector<int32_t>& token_ids,
                       std::vector<int32_t>& out_next_tokens,
@@ -5305,6 +5481,11 @@ bool Engine::decode_batch(const std::vector<int>& active_slots,
                           std::string* err) {
     if (!impl_) return false;
     return impl_->decode_batch(active_slots, token_ids, out_next_tokens, err);
+}
+
+bool Engine::populate_slot_kv_to(int slot, int target_tokens, std::string* err) {
+    if (!impl_) return false;
+    return impl_->populate_slot_kv_to(slot, target_tokens, err);
 }
 
 PrefixCacheStats Engine::prefix_cache_stats() const {

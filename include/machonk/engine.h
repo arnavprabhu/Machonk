@@ -227,6 +227,9 @@ public:
                       const std::vector<int32_t>& token_ids,
                       std::vector<int32_t>& out_next_tokens,
                       std::string* err = nullptr);
+    // Test/benchmark helper: allocates physical KV pages up to target_tokens and
+    // fills them by replicating already-prefilled real KV/indexer pages of `slot`.
+    bool populate_slot_kv_to(int slot, int target_tokens, std::string* err = nullptr);
     PrefixCacheStats prefix_cache_stats() const;
     void reset_prefix_cache_stats();
 

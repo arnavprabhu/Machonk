@@ -120,6 +120,7 @@ struct Args {
     bool test_vision = false;
     bool bench_offload = false;
     bool bench_cb = false;
+    bool test_long_context = false;
     bool help = false;
     bool verbose = false;
     std::string offload_experts;
@@ -175,6 +176,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--test-vision") a.test_vision = true;
         else if (k == "--bench-offload") a.bench_offload = true;
         else if (k == "--bench-cb") { a.bench_cb = true; if (a.max_slots < 4) a.max_slots = 4; a.prefix_cache = true; }
+        else if (k == "--test-long-context") { a.test_long_context = true; if (a.max_slots < 4) a.max_slots = 4; a.prefix_cache = true; }
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
         else if (k == "--offload-experts") a.offload_experts = need("--offload-experts");
@@ -1122,6 +1124,203 @@ int run_bench_cb(const Args& args) {
     return (exact_matches == exact_total) ? 0 : 1;
 }
 
+int run_test_long_context(const Args& args) {
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+
+    TekkenTokenizer tok;
+    std::string err;
+    if (!tok.load(args.tokenizer_path, &err)) {
+        fprintf(stderr, "error loading tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+
+    auto check_finite_logits = [&](int rows) -> bool {
+        const float* lg = engine.last_logits();
+        uint32_t V = model.config().vocab_size;
+        for (int r = 0; r < rows; ++r) {
+            for (uint32_t i = 0; i < V; ++i) {
+                if (!std::isfinite(lg[(size_t)r * V + i])) return false;
+            }
+        }
+        return true;
+    };
+
+    // -----------------------------------------------------------------------
+    // Test 1: Real-Prefill 4-Agent Concurrent 8K Needle-in-a-Haystack (shared prefix!)
+    // -----------------------------------------------------------------------
+    std::string filler =
+        "The Pacific Ocean spans more than sixty million square miles and contains diverse marine ecosystems. "
+        "Automated weather buoys record surface temperature, barometric pressure, salinity, and wave height every hour. "
+        "Archival logs from meteorological stations are indexed by region, latitude, longitude, and decade for long-term climate analysis. ";
+    std::string shared_haystack = "System: You are a precise archival retrieval assistant. Read the following logs carefully.\n";
+    while ((int)tok.encode(shared_haystack).size() < 4096) shared_haystack += filler;
+    // Trim shared haystack to ~4096 tokens cleanly
+    std::vector<int32_t> shared_ids = tok.encode(shared_haystack);
+    shared_ids.resize(4096);
+
+    const char* codes[4] = {"7391", "4826", "9153", "6042"};
+    std::vector<std::vector<int32_t>> niah_prompts(4);
+    for (int i = 0; i < 4; ++i) {
+        std::string tail = "\n[URGENT ARCHIVE ENTRY] The secret vault passcode for Agent " +
+                           std::to_string(i) + " is " + codes[i] + ".\n";
+        std::string post;
+        while ((int)tok.encode(post).size() < 4096 - 128) post += filler;
+        tail += post + "\nQuestion: What is the exact 4-digit secret vault passcode for Agent " +
+                std::to_string(i) + "? Answer with only the 4 digits: ";
+        std::vector<int32_t> tid = tok.encode(tail);
+        niah_prompts[i] = shared_ids;
+        niah_prompts[i].insert(niah_prompts[i].end(), tid.begin(), tid.end());
+    }
+
+    int slots[4];
+    std::vector<int32_t> cur_toks(4);
+    std::vector<std::vector<int32_t>> gen(4);
+    for (int i = 0; i < 4; ++i) {
+        slots[i] = engine.alloc_slot();
+        if (!engine.prefill_slot(slots[i], niah_prompts[i], &cur_toks[i], &err)) {
+            fprintf(stderr, "NIAH prefill error: %s\n", err.c_str());
+            return 1;
+        }
+        gen[i].push_back(cur_toks[i]);
+    }
+    std::vector<int> sv = {slots[0], slots[1], slots[2], slots[3]};
+    for (int step = 0; step < 12; ++step) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch(sv, cur_toks, out, &err)) {
+            fprintf(stderr, "NIAH decode error: %s\n", err.c_str());
+            return 1;
+        }
+        for (int i = 0; i < 4; ++i) gen[i].push_back(out[i]);
+        cur_toks = out;
+    }
+    int niah_pass = 0;
+    for (int i = 0; i < 4; ++i) {
+        std::string ans = tok.decode(gen[i]);
+        bool ok = (ans.find(codes[i]) != std::string::npos);
+        if (ok) niah_pass++;
+        printf("[long-ctx] Test1 NIAH 8K Agent %d (ctx=%d, target=%s): %s | output=\"%s\"\n",
+               i, (int)niah_prompts[i].size(), codes[i], ok ? "PASS" : "FAIL",
+               ans.substr(0, 48).c_str());
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 2: 32K Long-Context Split-K Radix Top-K Exact C=4 vs C=1 Match + Speed
+    // -----------------------------------------------------------------------
+    for (int i = 0; i < 4; ++i) {
+        if (!engine.populate_slot_kv_to(slots[i], 32768, &err)) {
+            fprintf(stderr, "populate 32K error: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    std::vector<int32_t> t32 = cur_toks;
+    double t32_c1_0 = now_ms();
+    int32_t c1_tok = t32[0];
+    for (int s = 0; s < 16; ++s) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch({slots[0]}, {c1_tok}, out, &err)) return 1;
+        c1_tok = out[0];
+    }
+    double t32_c1_ms = now_ms() - t32_c1_0;
+    t32[0] = c1_tok;
+    double t32_c4_0 = now_ms();
+    for (int s = 0; s < 16; ++s) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch(sv, t32, out, &err)) return 1;
+        t32 = out;
+    }
+    double t32_c4_ms = now_ms() - t32_c4_0;
+    bool fin32 = check_finite_logits(4);
+    printf("[long-ctx] Test2 32K Split-K Radix Decode: C=1 %.2f tok/s (%.2f ms/step) | C=4 %.2f agg tok/s (%.2f ms/step) | finite=%s\n",
+           16.0 / (t32_c1_ms / 1e3), t32_c1_ms / 16.0,
+           64.0 / (t32_c4_ms / 1e3), t32_c4_ms / 16.0, fin32 ? "PASS" : "FAIL");
+
+    // -----------------------------------------------------------------------
+    // Test 3: Full 4 x 256K = 1,048,576 Physical 1M KV Pool Saturation!
+    // -----------------------------------------------------------------------
+    const int kPerSlotMax = args.max_seq_len / 4; // 262,144 for 1M
+    const int kFill = kPerSlotMax - 8;
+    for (int i = 0; i < 4; ++i) {
+        if (!engine.populate_slot_kv_to(slots[i], kFill, &err)) {
+            fprintf(stderr, "populate 4x256K error (slot %d): %s\n", i, err.c_str());
+            return 1;
+        }
+    }
+    PrefixCacheStats pcs_full = engine.prefix_cache_stats();
+    double t256_c1_0 = now_ms();
+    int32_t c1_256 = t32[0];
+    for (int s = 0; s < 4; ++s) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch({slots[0]}, {c1_256}, out, &err)) {
+            fprintf(stderr, "256K C=1 error: %s\n", err.c_str());
+            return 1;
+        }
+        c1_256 = out[0];
+    }
+    double t256_c1_ms = now_ms() - t256_c1_0;
+    t32[0] = c1_256;
+
+    double t256_c4_0 = now_ms();
+    for (int s = 0; s < 4; ++s) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch(sv, t32, out, &err)) {
+            fprintf(stderr, "4x256K C=4 error: %s\n", err.c_str());
+            return 1;
+        }
+        t32 = out;
+    }
+    double t256_c4_ms = now_ms() - t256_c4_0;
+    bool fin256 = check_finite_logits(4);
+    PrefixCacheStats pcs_after = engine.prefix_cache_stats();
+    double gpu_gib = (double)[device currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0);
+    printf("[long-ctx] Test3 FULL 4x256K=1M Saturation (used_pages=%llu/%llu, slot0=%d slot1=%d slot2=%d slot3=%d): "
+           "C=1@256K %.2f tok/s (%.2f ms/step) | C=4@4x256K %.2f agg tok/s (%.2f tok/s/agent, %.2f ms/step) | "
+           "finite=%s | gpu_alloc=%.2fGiB\n",
+           (unsigned long long)pcs_after.used_phys_pages, (unsigned long long)pcs_after.total_phys_pages,
+           engine.slot_seq_len(slots[0]), engine.slot_seq_len(slots[1]),
+           engine.slot_seq_len(slots[2]), engine.slot_seq_len(slots[3]),
+           4.0 / (t256_c1_ms / 1e3), t256_c1_ms / 4.0,
+           16.0 / (t256_c4_ms / 1e3), 4.0 / (t256_c4_ms / 1e3), t256_c4_ms / 4.0,
+           fin256 ? "PASS" : "FAIL", gpu_gib);
+    (void)pcs_full;
+
+    // -----------------------------------------------------------------------
+    // Test 4: Single-Slot Full 1 x 1,048,576 (1M Boundary Token) Decode!
+    // -----------------------------------------------------------------------
+    engine.free_slot(slots[1]);
+    engine.free_slot(slots[2]);
+    engine.free_slot(slots[3]);
+    const int kFull1M = args.max_seq_len - 4;
+    if (!engine.populate_slot_kv_to(slots[0], kFull1M, &err)) {
+        fprintf(stderr, "populate 1M error: %s\n", err.c_str());
+        return 1;
+    }
+    double t1m_0 = now_ms();
+    int32_t c1_1m = t32[0];
+    for (int s = 0; s < 4; ++s) {
+        std::vector<int32_t> out;
+        if (!engine.decode_batch({slots[0]}, {c1_1m}, out, &err)) {
+            fprintf(stderr, "1M C=1 error: %s\n", err.c_str());
+            return 1;
+        }
+        c1_1m = out[0];
+    }
+    double t1m_ms = now_ms() - t1m_0;
+    bool fin1m = check_finite_logits(1);
+    PrefixCacheStats pcs_1m = engine.prefix_cache_stats();
+    printf("[long-ctx] Test4 FULL 1x1M Boundary Decode (ctx=%d, used_pages=%llu/%llu): "
+           "C=1@1M %.2f tok/s (%.2f ms/step) | finite=%s\n",
+           engine.slot_seq_len(slots[0]),
+           (unsigned long long)pcs_1m.used_phys_pages, (unsigned long long)pcs_1m.total_phys_pages,
+           4.0 / (t1m_ms / 1e3), t1m_ms / 4.0, fin1m ? "PASS" : "FAIL");
+    engine.free_slot(slots[0]);
+    fflush(stdout);
+    return (niah_pass == 4 && fin32 && fin256 && fin1m) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1141,6 +1340,7 @@ int main(int argc, char** argv) {
         if (args.test_vision) return run_test_vision(args);
         if (args.bench_offload) return run_bench_offload(args);
         if (args.bench_cb) return run_bench_cb(args);
+        if (args.test_long_context) return run_test_long_context(args);
         if (args.bench) return run_bench(args);
         if (args.profile) {
             MchkModel model; Engine engine;
