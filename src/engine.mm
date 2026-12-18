@@ -319,6 +319,8 @@ struct Engine::Impl {
     id<MTLBuffer> b_dsa_w_idx = nil;
     id<MTLBuffer> b_dsa_attn_out = nil;
     id<MTLBuffer> b_dsa_topk = nil;
+    id<MTLBuffer> b_dsa_idx_scores = nil;
+    size_t dsa_idx_scores_cap = 0;
     id<MTLBuffer> b_dsa_split_out = nil;
     id<MTLBuffer> b_dsa_split_m = nil;
     id<MTLBuffer> b_dsa_split_l = nil;
@@ -1070,14 +1072,51 @@ struct Engine::Impl {
             enc_linear(ctx, b_dsa_ln_x, 0, T, D, wq_b, b_dsa_q_idx, 0, false);
             WRef wproj = make_wref(dw.wproj);
             enc_linear(ctx, x_in, 0, T, D, wproj, b_dsa_w_idx, 0, true);
-            set_pipe(ctx, "dsa_indexer_topk");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
-            set_params(e, ip);
-            bind(e, b_dsa_q_idx, 0, 1);
-            bind(e, ds.k_idx_cache, 0, 2);
-            bind(e, b_dsa_w_idx, 0, 3);
-            bind(e, b_dsa_topk, 0, 4);
-            dispatch(e, T, 1, 1, 256);
+            static bool use_ref_idx = (getenv("MACHONK_REF_INDEXER") != nullptr);
+            if (!use_ref_idx && dsa_didx == 128 && dsa_Hidx <= 4 && total_len > 0 && dsa_idx_scores_cap >= total_len) {
+                uint32_t T_tile = std::min<uint32_t>(T, std::max<uint32_t>(1u, (uint32_t)(dsa_idx_scores_cap / total_len)));
+                for (uint32_t t0 = 0; t0 < T; t0 += T_tile) {
+                    uint32_t T_sub = std::min<uint32_t>(T_tile, T - t0);
+                    DsaIndexerParams ip_sub = ip;
+                    ip_sub.T = T_sub;
+                    ip_sub.seq_offset = (uint32_t)seq_offset + t0;
+                    ip_sub.total_len = total_len;
+                    if (T_sub >= 8) {
+                        set_pipe(ctx, "dsa_indexer_scores_nax");
+                        id<MTLComputeCommandEncoder> e = ctx.compute();
+                        set_params(e, ip_sub);
+                        bind(e, b_dsa_q_idx, (NSUInteger)t0 * dsa_Hidx * dsa_didx * 2, 1);
+                        bind(e, ds.k_idx_cache, 0, 2);
+                        bind(e, b_dsa_w_idx, (NSUInteger)t0 * dsa_Hidx * 4, 3);
+                        bind(e, b_dsa_idx_scores, 0, 4);
+                        dispatch(e, ceil_div(total_len, 64), ceil_div(T_sub, 32), 1, 128);
+                    } else {
+                        set_pipe(ctx, "dsa_indexer_scores_smallm");
+                        id<MTLComputeCommandEncoder> e = ctx.compute();
+                        set_params(e, ip_sub);
+                        bind(e, b_dsa_q_idx, (NSUInteger)t0 * dsa_Hidx * dsa_didx * 2, 1);
+                        bind(e, ds.k_idx_cache, 0, 2);
+                        bind(e, b_dsa_w_idx, (NSUInteger)t0 * dsa_Hidx * 4, 3);
+                        bind(e, b_dsa_idx_scores, 0, 4);
+                        dispatch(e, ceil_div(total_len, 8), T_sub, 1, 256);
+                    }
+                    set_pipe(ctx, "dsa_indexer_radix_topk");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ip_sub);
+                    bind(e, b_dsa_idx_scores, 0, 1);
+                    bind(e, b_dsa_topk, (NSUInteger)t0 * dsa_topk * 4, 2);
+                    dispatch(e, T_sub, 1, 1, 256);
+                }
+            } else {
+                set_pipe(ctx, "dsa_indexer_topk");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, ip);
+                bind(e, b_dsa_q_idx, 0, 1);
+                bind(e, ds.k_idx_cache, 0, 2);
+                bind(e, b_dsa_w_idx, 0, 3);
+                bind(e, b_dsa_topk, 0, 4);
+                dispatch(e, T, 1, 1, 256);
+            }
         }
         {
             DsaAttnParams p{};
@@ -1682,7 +1721,9 @@ struct Engine::Impl {
             "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
             "gdp_prep_norms", "gdp_recurrent_update", "gdp_recurrent_update_fast",
             "gdp_gated_rms_norm", "dsa_kv_write_f16",
-            "dsa_indexer_k_norm_write", "dsa_indexer_topk", "dsa_sparse_mqa_fwd",
+            "dsa_indexer_k_norm_write", "dsa_indexer_topk",
+            "dsa_indexer_scores_nax", "dsa_indexer_scores_smallm", "dsa_indexer_radix_topk",
+            "dsa_sparse_mqa_fwd",
             "dsa_mqa_decode_splitk", "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
             "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
@@ -1741,6 +1782,8 @@ struct Engine::Impl {
         alloc(b_dsa_w_idx, "dsa_w_idx", (size_t)C * dsa_Hidx * f32);
         alloc(b_dsa_attn_out, "dsa_attn_out", (size_t)C * dsa_H * dsa_d * half);
         alloc(b_dsa_topk, "dsa_topk", (size_t)C * dsa_topk * 4);
+        dsa_idx_scores_cap = std::max<size_t>((size_t)8 * 1024 * 1024, (size_t)cfg.max_seq_len);
+        alloc(b_dsa_idx_scores, "dsa_idx_scores", dsa_idx_scores_cap * 4);
         alloc(b_dsa_split_out, "dsa_split_out", (size_t)8 * dsa_H * 16 * dsa_d * f32);
         alloc(b_dsa_split_m, "dsa_split_m", (size_t)8 * dsa_H * 16 * f32);
         alloc(b_dsa_split_l, "dsa_split_l", (size_t)8 * dsa_H * 16 * f32);

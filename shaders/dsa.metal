@@ -526,3 +526,283 @@ kernel void dsa_mqa_decode_combine(constant DsaAttnParams& p [[buffer(0)]],
     op[0] = half4(acc0 * inv_l);
     op[1] = half4(acc1 * inv_l);
 }
+
+// ============================================================================
+// PARALLEL GPU LIGHTNING INDEXER (4K / 32K / 128K Long-Context Fast Path)
+//   Stage 1a: dsa_indexer_scores_nax    (T >= 8, M5 NAX FP16 32x64x128 matmul2d!)
+//   Stage 1b: dsa_indexer_scores_smallm (T < 8, 8 warps/TG full GPU saturation!)
+//   Stage 2 : dsa_indexer_radix_topk    (2-pass 11-bit parallel radix select, 0 heap!)
+// ============================================================================
+
+static inline uint mchk_float_to_ordered_u32(float f) {
+    if (f == 0.0f) f = 0.0f; // canonicalize -0.0f -> +0.0f
+    uint u = as_type<uint>(f);
+    uint mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+// Stage 1a: M5 NAX FP16 32x64x128 Indexer Scores (n_heads <= 4, head_dim == 128)
+// Reads K[64, 128] ONCE into threadgroup memory for all 4 heads & all 32 queries!
+// Grid: (ceil(total_len/64), ceil(T/32), 1), threads = 128 (execution_simdgroups<4>)
+kernel void dsa_indexer_scores_nax(constant DsaIndexerParams& p [[buffer(0)]],
+                                   device const half* q_idx [[buffer(1)]],
+                                   device const half* k_idx_cache [[buffer(2)]],
+                                   device const float* w_proj [[buffer(3)]],
+                                   device uint32_t* scores [[buffer(4)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint t0 = tgid.y * 32u;
+    uint j0 = tgid.x * 64u;
+    uint T = p.T;
+    uint total_len = p.total_len;
+    if (t0 >= T || j0 >= total_len) return;
+
+    // Early causal skip: entire 32x64 block is strictly above the causal diagonal!
+    uint max_causal_j = p.seq_offset + min(T - 1u, t0 + 31u);
+    if (j0 > max_causal_j) return;
+
+    threadgroup half smK[64 * 128];   // 16 KB (loaded ONCE for all 4 heads!)
+    threadgroup half smQ[32 * 128];   // 8 KB
+    threadgroup float smW[32 * 4];    // 0.5 KB
+
+    uint n_heads = p.n_heads;
+    // Load scaled w_proj[32, 4]
+    if (tid < 128u) {
+        uint lm = tid >> 2u;
+        uint h = tid & 3u;
+        uint gt = t0 + lm;
+        smW[tid] = (gt < T && h < n_heads)
+                       ? (w_proj[uint64_t(gt) * n_heads + h] * p.w_scale)
+                       : 0.0f;
+    }
+
+    // Load K_idx[j0..j0+63, 0..127] as 16 half4 loads per thread (64 * 32 = 2048 half4s / 128 = 16)
+    uint k_row0 = tid >> 5u;      // 0..3
+    uint k_col4 = tid & 31u;      // 0..31 (x4 = 0..124)
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 16u; ++s) {
+        uint r = s * 4u + k_row0;
+        uint gj = j0 + r;
+        half4 kv = (gj < total_len)
+                       ? *reinterpret_cast<device const half4*>(k_idx_cache + uint64_t(gj) * 128ull + k_col4 * 4u)
+                       : half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(smK + r * 128u + k_col4 * 4u) = kv;
+    }
+
+    constexpr auto desc = matmul2d_descriptor(32, 64, 128, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>
+        tQ(smQ, extents<int32_t, 128, 32>());
+    tensor<threadgroup half, extents<int32_t, 128, 64>, tensor_inline>
+        tK(smK, extents<int32_t, 128, 64>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+
+    float tot[16];
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) tot[i] = 0.0f;
+
+    uint64_t q_stride = uint64_t(n_heads) * 128ull;
+    for (uint h = 0u; h < n_heads; ++h) {
+        // Load Q_idx[t0..t0+31, h, 0..127] (32 * 32 = 1024 half4s / 128 = 8 per thread)
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < 8u; ++s) {
+            uint r = s * 4u + k_row0;
+            uint gt = t0 + r;
+            half4 qv = (gt < T)
+                           ? *reinterpret_cast<device const half4*>(
+                                 q_idx + uint64_t(gt) * q_stride + uint64_t(h) * 128ull + k_col4 * 4u)
+                           : half4(0.0h);
+            *reinterpret_cast<threadgroup half4*>(smQ + r * 128u + k_col4 * 4u) = qv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        op.run(tQ, tK, cT);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                uint lm = uint(idx[1]);
+                tot[i] = fma(smW[lm * 4u + h], max(0.0f, cT[i]), tot[i]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint t = t0 + uint(idx[1]);
+            uint j = j0 + uint(idx[0]);
+            if (t < T && j <= p.seq_offset + t) {
+                scores[uint64_t(t) * uint64_t(total_len) + uint64_t(j)] = mchk_float_to_ordered_u32(tot[i]);
+            }
+        }
+    }
+}
+
+// Stage 1b: Parallel Small-M Indexer Scores (T < 8 decode at ctx > 2048!)
+// Grid: (ceil(total_len/8), T, 1), threads = 256 (8 warps = 8 keys/TG, 0 barriers!)
+kernel void dsa_indexer_scores_smallm(constant DsaIndexerParams& p [[buffer(0)]],
+                                      device const half* q_idx [[buffer(1)]],
+                                      device const half* k_idx_cache [[buffer(2)]],
+                                      device const float* w_proj [[buffer(3)]],
+                                      device uint32_t* scores [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    uint t = tgid.y;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint j = tgid.x * 8u + warp;
+    if (t >= p.T) return;
+    uint count = p.seq_offset + t + 1u;
+    if (j >= count) return;
+
+    uint n_heads = p.n_heads;
+    float4 kv = float4(*reinterpret_cast<device const half4*>(k_idx_cache + uint64_t(j) * 128ull + lane * 4u));
+    uint64_t q_row = uint64_t(t) * uint64_t(n_heads) * 128ull;
+    float total = 0.0f;
+    for (uint h = 0u; h < n_heads; ++h) {
+        float4 qv = float4(*reinterpret_cast<device const half4*>(q_idx + q_row + uint64_t(h) * 128ull + lane * 4u));
+        float d = simd_sum(dot(qv, kv));
+        if (lane == 0u) {
+            float wh = w_proj[uint64_t(t) * n_heads + h] * p.w_scale;
+            total = fma(wh, max(0.0f, d), total);
+        }
+    }
+    if (lane == 0u) {
+        scores[uint64_t(t) * uint64_t(p.total_len) + uint64_t(j)] = mchk_float_to_ordered_u32(total);
+    }
+}
+
+// Helper: parallel descending prefix sum over 2048-bin histogram to find exact threshold bin!
+static inline uint radix_find_threshold_bin(threadgroup atomic_uint* sm_hist,
+                                            threadgroup uint* sm_wsum,
+                                            threadgroup uint& sm_found,
+                                            uint target,
+                                            uint tid) {
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint my_sum = 0u;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+        my_sum += atomic_load_explicit(&sm_hist[2047u - (tid * 8u + k)], memory_order_relaxed);
+    }
+    uint w_excl = simd_prefix_exclusive_sum(my_sum);
+    if (lane == 31u) sm_wsum[warp] = w_excl + my_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        uint v = (lane < 8u) ? sm_wsum[lane] : 0u;
+        uint pe = simd_prefix_exclusive_sum(v);
+        if (lane < 8u) sm_wsum[lane] = pe;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint base = sm_wsum[warp] + w_excl;
+    if (base < target && base + my_sum >= target) {
+        uint acc = base;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint bin = 2047u - (tid * 8u + k);
+            uint c = atomic_load_explicit(&sm_hist[bin], memory_order_relaxed);
+            if (acc + c >= target) {
+                sm_found = bin;
+                break;
+            }
+            acc += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm_found;
+}
+
+// Stage 2: 100% Parallel 2-Pass 11-bit Radix Top-K Selection (22-bit IEEE-754 resolution!)
+// ZERO serial thread-0 heap, ZERO 2048 bitonic sort!
+// Grid: (T, 1, 1), threads = 256
+kernel void dsa_indexer_radix_topk(constant DsaIndexerParams& p [[buffer(0)]],
+                                   device const uint32_t* scores [[buffer(1)]],
+                                   device int32_t* topk_indices [[buffer(2)]],
+                                   uint t [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    if (t >= p.T) return;
+    uint topk = p.topk;
+    uint count = p.seq_offset + t + 1u;
+    uint64_t out_row = uint64_t(t) * uint64_t(topk);
+
+    if (count <= topk) {
+        for (uint r = tid; r < topk; r += 256u) {
+            topk_indices[out_row + uint64_t(r)] = (r < count) ? int32_t(r) : int32_t(-1);
+        }
+        return;
+    }
+
+    threadgroup atomic_uint sm_hist[2048];
+    threadgroup atomic_uint sm_out_cnt;
+    threadgroup uint sm_wsum[8];
+    threadgroup uint sm_found;
+
+    uint64_t row = uint64_t(t) * uint64_t(p.total_len);
+
+    // Pass 1: top 11 bits (key >> 21)
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&sm_hist[i], 0u, memory_order_relaxed);
+    }
+    if (tid == 0u) atomic_store_explicit(&sm_out_cnt, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < count; j += 256u) {
+        uint h1 = scores[row + uint64_t(j)] >> 21u;
+        atomic_fetch_add_explicit(&sm_hist[h1], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint b1 = radix_find_threshold_bin(sm_hist, sm_wsum, sm_found, topk, tid);
+
+    // Pass 2: emit strictly > b1 and histogram next 11 bits for == b1
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&sm_hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < count; j += 256u) {
+        uint k = scores[row + uint64_t(j)];
+        uint h1 = k >> 21u;
+        if (h1 > b1) {
+            uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
+            if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
+        } else if (h1 == b1) {
+            uint h2 = (k >> 10u) & 2047u;
+            atomic_fetch_add_explicit(&sm_hist[h2], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint emitted = atomic_load_explicit(&sm_out_cnt, memory_order_relaxed);
+    if (emitted >= topk) return;
+    uint rem = topk - emitted;
+
+    uint b2 = radix_find_threshold_bin(sm_hist, sm_wsum, sm_found, rem, tid);
+
+    // Pass 3a: emit h1 == b1 && h2 > b2
+    for (uint j = tid; j < count; j += 256u) {
+        uint k = scores[row + uint64_t(j)];
+        if ((k >> 21u) == b1 && ((k >> 10u) & 2047u) > b2) {
+            uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
+            if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 3b: tie-fill h1 == b1 && h2 == b2 up to topk
+    if (atomic_load_explicit(&sm_out_cnt, memory_order_relaxed) < topk) {
+        for (uint j = tid; j < count; j += 256u) {
+            uint k = scores[row + uint64_t(j)];
+            if ((k >> 21u) == b1 && ((k >> 10u) & 2047u) == b2) {
+                uint pos = atomic_fetch_add_explicit(&sm_out_cnt, 1u, memory_order_relaxed);
+                if (pos < topk) topk_indices[out_row + uint64_t(pos)] = int32_t(j);
+            }
+        }
+    }
+}

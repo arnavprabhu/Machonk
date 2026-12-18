@@ -179,3 +179,22 @@
 
 </details>
 
+| 2026-12-18 10:21 UTC | 1286.96 | 1210.27 | 1108.48 | n/a | 44.17 | 79.59 | 2.667 | 3.191804e-02 | 88.942% | 92.19% | 44.950 | 45.79 | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 10:21 UTC
+- Prefill lengths requested: 512,4096,32768; decode steps: 32; decode context: 512; MTP K: 3
+  - Prefill 512: 1286.963 tok/s (397.84 ms), peak GPU 45.79 GiB
+  - Prefill 4096: 1210.271 tok/s (3384.37 ms), peak GPU 45.79 GiB
+  - Prefill 32768: 1108.485 tok/s (29561.07 ms), peak GPU 45.79 GiB
+- Decode raw M=1: 44.168 tok/s, 22.641 ms/token, 32 steps, context 512
+- Decode MTP K=3: 79.591 tok/s, 33.504 ms/round, 32 tokens in 12 rounds, mean accepted tokens/step=2.6667, mean accepted drafts=1.6667, context 512
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.191804e-02, max=2.445382e-01, top-1% (k=2621) agreement=0.889421, top-1 exact match=0.921875
+- Peak wired GPU memory: 49,168,335,976 bytes (45.79 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+
