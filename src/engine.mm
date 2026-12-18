@@ -1482,22 +1482,19 @@ struct Engine::Impl {
     void enc_mtp_build_concat(Ctx& ctx, uint32_t T, id<MTLBuffer> ids, NSUInteger ids_off_elems,
                               id<MTLBuffer> prev_hidden, NSUInteger prev_off_elems) {
         enc_embed(ctx, ids, ids_off_elems, T, b_embed, 0);
-        enc_rms_f16(ctx, T, D, mc.norm_eps, b_embed, 0, mtp.norm_e, b_mtp_e_norm, 0, 0);
-        enc_rms_f16(ctx, T, D, mc.norm_eps, prev_hidden, prev_off_elems, mtp.norm_h,
-                    b_mtp_h_norm, 0, 0);
-        id<MTLBlitCommandEncoder> bl = ctx.blitEnc();
-        for (uint32_t t = 0; t < T; t++) {
-            [bl copyFromBuffer:b_mtp_e_norm
-                    sourceOffset:(NSUInteger)t * D * 2
-                        toBuffer:b_mtp_concat
-                 destinationOffset:(NSUInteger)t * (2 * D) * 2
-                            size:(NSUInteger)D * 2];
-            [bl copyFromBuffer:b_mtp_h_norm
-                    sourceOffset:(NSUInteger)t * D * 2
-                        toBuffer:b_mtp_concat
-                 destinationOffset:((NSUInteger)t * (2 * D) + D) * 2
-                            size:(NSUInteger)D * 2];
-        }
+        set_pipe(ctx, "mtp_rms_concat_f16");
+        id<MTLComputeCommandEncoder> e = ctx.compute();
+        RmsNormParams rp{};
+        rp.T = T;
+        rp.D = D;
+        rp.eps = mc.norm_eps;
+        set_params(e, rp);
+        bind(e, b_embed, 0, 1);
+        bind(e, prev_hidden, prev_off_elems * 2, 2);
+        bind_desc(e, mtp.norm_e, 3);
+        bind_desc(e, mtp.norm_h, 4);
+        bind(e, b_mtp_concat, 0, 5);
+        dispatch(e, 2 * T, 1, 1, 256);
         WRef lin = make_wref(mtp.linear);
         enc_linear(ctx, b_mtp_concat, 0, T, 2 * D, lin, b_x_mixer, 0, false);
         enc_rms_f16(ctx, T, D, mc.norm_eps, b_x_mixer, 0, mtp.moe.shortcut_norm, b_x_shortcut, 0,
@@ -1661,7 +1658,7 @@ struct Engine::Impl {
             "wide_residual_init", "wide_residual_step", "rms_norm_f16", "rms_norm_f32",
             "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
             "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32",
-            "argmax_f32_stage1", "argmax_f32_stage2",
+            "argmax_f32_stage1", "argmax_f32_stage2", "mtp_rms_concat_f16",
             "linear_f16_gemv", "linear_f16_gemv_smallm",
             "linear_f16_gemm", "linear_int8_blk32_gemv", "linear_int8_blk32_gemv_smallm",
             "linear_int8_blk32_gemm_nax", "linear_int8_blk32_gemm_nax_preq",

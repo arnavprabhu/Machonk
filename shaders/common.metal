@@ -116,6 +116,7 @@ kernel void wide_residual_step(constant WideResidualParams& p [[buffer(0)]],
     constexpr uint kMaxPerThr = 12u; // supports D <= 3072 in registers (0 KB smem!)
     threadgroup float sm_factors[16];
     threadgroup float sm_red[8];
+    threadgroup float sm_red2[8];
 
     if (t >= p.T) return;
     uint D = p.D;
@@ -139,12 +140,89 @@ kernel void wide_residual_step(constant WideResidualParams& p [[buffer(0)]],
     float a0 = sm_factors[6], a1 = sm_factors[7], a2 = sm_factors[8];
     float b0 = sm_factors[9], b1 = sm_factors[10], b2 = sm_factors[11];
 
+    uint64_t tD = uint64_t(t) * uint64_t(D);
+    uint64_t tSD = uint64_t(t) * uint64_t(S) * uint64_t(D);
+
+    if (S == 3u && (D & 3u) == 0u && D <= 3072u) {
+        uint D4 = D >> 2u;
+        float4 m1[3];
+        float4 m2[3];
+        float sq1 = 0.0f;
+        float sq2 = 0.0f;
+        device const half4* s0_in = reinterpret_cast<device const half4*>(streams_in + tSD + 0ull * D);
+        device const half4* s1_in = reinterpret_cast<device const half4*>(streams_in + tSD + 1ull * D);
+        device const half4* s2_in = reinterpret_cast<device const half4*>(streams_in + tSD + 2ull * D);
+        device half4* s0_out = reinterpret_cast<device half4*>(streams_out + tSD + 0ull * D);
+        device half4* s1_out = reinterpret_cast<device half4*>(streams_out + tSD + 1ull * D);
+        device half4* s2_out = reinterpret_cast<device half4*>(streams_out + tSD + 2ull * D);
+        device const half4* u1_in = reinterpret_cast<device const half4*>(update + tD);
+        device const half4* u2_in = reinterpret_cast<device const half4*>(extra_update + tD);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 3u; ++i) {
+            uint idx = tid + i * 256u;
+            if (idx < D4) {
+                float4 x0 = float4(s0_in[idx]);
+                float4 x1 = float4(s1_in[idx]);
+                float4 x2 = float4(s2_in[idx]);
+                if (do_write) {
+                    float4 upd = float4(u1_in[idx]) + float4(u2_in[idx]);
+                    x0 = fma(upd, w0, x0 * r0);
+                    x1 = fma(upd, w1, x1 * r1);
+                    x2 = fma(upd, w2, x2 * r2);
+                    s0_out[idx] = half4(x0);
+                    s1_out[idx] = half4(x1);
+                    s2_out[idx] = half4(x2);
+                }
+                float4 mix1 = fma(a2, x2, fma(a1, x1, a0 * x0));
+                m1[i] = mix1;
+                sq1 += dot(mix1, mix1);
+                if (do_read2) {
+                    float4 mix2 = fma(b2, x2, fma(b1, x1, b0 * x0));
+                    m2[i] = mix2;
+                    sq2 += dot(mix2, mix2);
+                }
+            }
+        }
+        // Combined SINGLE-BARRIER reduction for both sq1 and sq2!
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        float ws1 = simd_sum(sq1);
+        float ws2 = do_read2 ? simd_sum(sq2) : 0.0f;
+        if (lane == 0u) {
+            sm_red[warp] = ws1;
+            sm_red2[warp] = ws2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total1 = 0.0f, total2 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint w = 0u; w < 8u; ++w) {
+            total1 += sm_red[w];
+            if (do_read2) total2 += sm_red2[w];
+        }
+        float inv1 = rsqrt(total1 / float(D) + p.eps);
+        float inv2 = do_read2 ? rsqrt(total2 / float(D) + p.eps) : 0.0f;
+
+        device const float4* nw1 = reinterpret_cast<device const float4*>(norm_w1);
+        device const float4* nw2 = reinterpret_cast<device const float4*>(norm_w2);
+        device half4* o1 = reinterpret_cast<device half4*>(out1 + tD);
+        device half4* o2 = reinterpret_cast<device half4*>(out2 + tD);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 3u; ++i) {
+            uint idx = tid + i * 256u;
+            if (idx < D4) {
+                o1[idx] = half4(m1[i] * inv1 * nw1[idx]);
+                if (do_read2) {
+                    o2[idx] = half4(m2[i] * inv2 * nw2[idx]);
+                }
+            }
+        }
+        return;
+    }
+
     float m1[kMaxPerThr];
     float m2[kMaxPerThr];
     float sq1 = 0.0f;
     float sq2 = 0.0f;
-    uint64_t tD = uint64_t(t) * uint64_t(D);
-    uint64_t tSD = uint64_t(t) * uint64_t(S) * uint64_t(D);
 
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < kMaxPerThr; ++i) {
@@ -520,5 +598,55 @@ kernel void argmax_f32_stage2(constant GemmParams& p [[buffer(0)]],
             }
         }
         out_ids[m] = mi;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused MTP RMSNorm(embed) + RMSNorm(prev_hidden) + Concat -> [T, 2*D] fp16
+// Eliminates 2x RMSNorm + 2x Blit copies (and Compute->Blit->Compute encoder switch)!
+// Grid: (2 * T, 1, 1), threads = 256
+// ---------------------------------------------------------------------------
+kernel void mtp_rms_concat_f16(constant RmsNormParams& p [[buffer(0)]],
+                               device const half* embed [[buffer(1)]],
+                               device const half* prev_hidden [[buffer(2)]],
+                               device const float* norm_e [[buffer(3)]],
+                               device const float* norm_h [[buffer(4)]],
+                               device half* concat_out [[buffer(5)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    uint t = tgid >> 1u;
+    uint side = tgid & 1u;
+    if (t >= p.T) return;
+    uint D = p.D;
+    device const half* x = (side == 0u ? embed : prev_hidden) + uint64_t(t) * uint64_t(D);
+    device const float* w = (side == 0u) ? norm_e : norm_h;
+    device half* dst = concat_out + (uint64_t(t) * 2ull + uint64_t(side)) * uint64_t(D);
+
+    threadgroup float sm_red[8];
+    float sq = 0.0f;
+    if ((D & 3u) == 0u) {
+        uint D4 = D >> 2u;
+        device const half4* xp = reinterpret_cast<device const half4*>(x);
+        for (uint j = tid; j < D4; j += 256u) {
+            float4 v = float4(xp[j]);
+            sq += dot(v, v);
+        }
+        float total = mchk_block_reduce_sum(sq, tid, 256u, sm_red);
+        float inv = rsqrt(total / float(D) + p.eps);
+        device const float4* wp = reinterpret_cast<device const float4*>(w);
+        device half4* dp = reinterpret_cast<device half4*>(dst);
+        for (uint j = tid; j < D4; j += 256u) {
+            dp[j] = half4(float4(xp[j]) * inv * wp[j]);
+        }
+    } else {
+        for (uint j = tid; j < D; j += 256u) {
+            float v = float(x[j]);
+            sq = fma(v, v, sq);
+        }
+        float total = mchk_block_reduce_sum(sq, tid, 256u, sm_red);
+        float inv = rsqrt(total / float(D) + p.eps);
+        for (uint j = tid; j < D; j += 256u) {
+            dst[j] = half(float(x[j]) * inv * w[j]);
+        }
     }
 }

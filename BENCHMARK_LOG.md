@@ -89,3 +89,39 @@
 
 </details>
 
+| 2026-12-18 10:03 UTC | 980.34 | 867.49 | n/a | n/a | 44.12 | 79.88 | 2.667 | 3.337689e-02 | 89.176% | 92.19% | 44.950 | 45.73 | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 10:03 UTC
+- Prefill lengths requested: 512,4096; decode steps: 32; decode context: 512; MTP K: 3
+  - Prefill 512: 980.342 tok/s (522.27 ms), peak GPU 45.72 GiB
+  - Prefill 4096: 867.489 tok/s (4721.68 ms), peak GPU 45.72 GiB
+- Decode raw M=1: 44.117 tok/s, 22.667 ms/token, 32 steps, context 512
+- Decode MTP K=3: 79.878 tok/s, 33.384 ms/round, 32 tokens in 12 rounds, mean accepted tokens/step=2.6667, mean accepted drafts=1.6667, context 512
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.337689e-02, max=3.293282e-01, top-1% (k=2621) agreement=0.891764, top-1 exact match=0.921875
+- Peak wired GPU memory: 49,100,424,320 bytes (45.73 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+
+| 2026-12-18 10:06 UTC | 978.25 | 867.07 | n/a | n/a | 44.06 | 79.70 | 2.667 | 3.326661e-02 | 89.240% | 92.19% | 44.950 | 45.73 | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 10:06 UTC
+- Prefill lengths requested: 512,4096; decode steps: 32; decode context: 512; MTP K: 3
+  - Prefill 512: 978.253 tok/s (523.38 ms), peak GPU 45.72 GiB
+  - Prefill 4096: 867.066 tok/s (4723.98 ms), peak GPU 45.72 GiB
+- Decode raw M=1: 44.060 tok/s, 22.696 ms/token, 32 steps, context 512
+- Decode MTP K=3: 79.704 tok/s, 33.457 ms/round, 32 tokens in 12 rounds, mean accepted tokens/step=2.6667, mean accepted drafts=1.6667, context 512
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.326661e-02, max=2.500586e-01, top-1% (k=2621) agreement=0.892396, top-1 exact match=0.921875
+- Peak wired GPU memory: 49,100,325,920 bytes (45.73 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+
