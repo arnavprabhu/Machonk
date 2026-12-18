@@ -39,7 +39,9 @@ from mchk_format import (
     quantize_mxfp4_matrix, pack_mxfp4_data_scales, pack_mxfp4_native,
     encode_mxfp3_from_native, nibble_histogram_from_native, fit_mxfp3_lut,
     quantize_int8_blk32_matrix, quantize_int8_row_matrix,
-    enforce_hard_cap_bytes,
+    enforce_hard_cap_bytes, MCHK_FLAG_UE5M3_SCALE,
+    quantize_mxfp4_ue5m3_matrix, fit_mxfp3_ue5m3_lut_from_raw,
+    encode_mxfp3_ue5m3_batch, quantize_mxfp3_ue5m3_matrix,
 )
 
 DEFAULT_CKPT = os.path.join(
@@ -136,7 +138,8 @@ def write_moe_group_from_raw(writer: MchkWriter, prefix: str,
                              mxfp4_w1: np.ndarray, mxfp4_w2: np.ndarray,
                              expert_weight_w1: Optional[np.ndarray] = None,
                              expert_weight_w2: Optional[np.ndarray] = None,
-                             need_entries: bool = False) -> dict:
+                             need_entries: bool = False,
+                             use_ue5m3: bool = False) -> dict:
     """Pack a layer's 512 routed experts with native-MXFP4 or Bit-Sliced MXFP3.
 
     raw_w*: list of (weight_u8 [N,K/2], scale_u8 [N,K/32]) in native row-major
@@ -150,18 +153,25 @@ def write_moe_group_from_raw(writer: MchkWriter, prefix: str,
     mxfp4_w2 = np.asarray(mxfp4_w2, dtype=bool)
     assert mxfp4_w1.shape == (E,) and mxfp4_w2.shape == (E,)
 
-    # --- Fit per-layer LUTs on the layer's routed experts' E2M1 distribution.
-    hist1 = np.zeros(16, dtype=np.float64)
-    hist2 = np.zeros(16, dtype=np.float64)
+    # --- Fit per-layer LUTs on the layer's routed experts.
     ew1 = np.ones(E, dtype=np.float64) if expert_weight_w1 is None else np.asarray(expert_weight_w1, dtype=np.float64)
     ew2 = np.ones(E, dtype=np.float64) if expert_weight_w2 is None else np.asarray(expert_weight_w2, dtype=np.float64)
-    for e in range(E):
-        h = nibble_histogram_from_native(raw_w1[e][0])
-        hist1 += ew1[e] * h
-        h = nibble_histogram_from_native(raw_w2[e][0])
-        hist2 += ew2[e] * h
-    lut1, scale1, map1, stats1 = fit_mxfp3_lut(hist1)
-    lut2, scale2, map2, stats2 = fit_mxfp3_lut(hist2)
+    if use_ue5m3:
+        lut1, scale1, stats1 = fit_mxfp3_ue5m3_lut_from_raw(raw_w1, ew1)
+        lut2, scale2, stats2 = fit_mxfp3_ue5m3_lut_from_raw(raw_w2, ew2)
+        map1 = map2 = None
+        blob_flags = MCHK_FLAG_UE5M3_SCALE
+    else:
+        hist1 = np.zeros(16, dtype=np.float64)
+        hist2 = np.zeros(16, dtype=np.float64)
+        for e in range(E):
+            h = nibble_histogram_from_native(raw_w1[e][0])
+            hist1 += ew1[e] * h
+            h = nibble_histogram_from_native(raw_w2[e][0])
+            hist2 += ew2[e] * h
+        lut1, scale1, map1, stats1 = fit_mxfp3_lut(hist1)
+        lut2, scale2, map2, stats2 = fit_mxfp3_lut(hist2)
+        blob_flags = 0
 
     # --- Sizes per expert per matrix (data then 128B-aligned scale per expert)
     sizes1 = np.zeros(E, dtype=np.int64)
@@ -176,7 +186,7 @@ def write_moe_group_from_raw(writer: MchkWriter, prefix: str,
 
     group = writer.add_moe_group(
         prefix, E, (N1, K1), (N2, K2), sizes1.tolist(), sizes2.tolist(),
-        lut1, scale1, lut2, scale2)
+        lut1, scale1, lut2, scale2, flags_w1=blob_flags, flags_w2=blob_flags)
 
     entries = np.zeros(E, dtype=EXPERT_ENTRY_DTYPE)
     off1 = 0
@@ -196,32 +206,44 @@ def write_moe_group_from_raw(writer: MchkWriter, prefix: str,
         off2 += t2
     assert off1 == group["w1_bytes"] and off2 == group["w2_bytes"]
 
-    # --- Write packed payloads (streaming one expert at a time)
-    cur1 = 0
-    cur2 = 0
-    for e in range(E):
-        w1_u8, sc1_u8 = raw_w1[e]
-        w2_u8, sc2_u8 = raw_w2[e]
-        if mxfp4_w1[e]:
-            data1, scale1b = pack_mxfp4_native(w1_u8, sc1_u8)
-        else:
-            data1, scale1b = encode_mxfp3_from_native(w1_u8, sc1_u8, map1)
-        if mxfp4_w2[e]:
-            data2, scale2b = pack_mxfp4_native(w2_u8, sc2_u8)
-        else:
-            data2, scale2b = encode_mxfp3_from_native(w2_u8, sc2_u8, map2)
-        d1, s1, t1 = expert_matrix_payload_sizes(
-            int(entries[e]["w1_dtype"]), N1, K1)
-        d2, s2, t2 = expert_matrix_payload_sizes(
-            int(entries[e]["w2_dtype"]), N2, K2)
-        assert len(data1) == d1 and len(scale1b) == s1
-        assert len(data2) == d2 and len(scale2b) == s2
-        writer._write_at(group["w1_abs"] + cur1, data1)
-        writer._write_at(group["w1_abs"] + cur1 + d1, scale1b)
-        writer._write_at(group["w2_abs"] + cur2, data2)
-        writer._write_at(group["w2_abs"] + cur2 + d2, scale2b)
-        cur1 += t1
-        cur2 += t2
+    # --- Write packed payloads (batched MPS for UE5M3 MXFP3, streaming native for MXFP4)
+    def _write_matrix_list(raw_list, mxfp4_mask, lut, lsc, map_arr, shape_nk, blob_abs, blob_rel, is_w1):
+        N, K = shape_nk
+        dt_key = "w1_dtype" if is_w1 else "w2_dtype"
+        doff_key = "w1_data_offset" if is_w1 else "w2_data_offset"
+        soff_key = "w1_scale_offset" if is_w1 else "w2_scale_offset"
+        mx3_indices = []
+        for e in range(E):
+            if mxfp4_mask[e]:
+                data_b, scale_b = pack_mxfp4_native(raw_list[e][0], raw_list[e][1])
+                d_sz, s_sz, _ = expert_matrix_payload_sizes(int(entries[e][dt_key]), N, K)
+                assert len(data_b) == d_sz and len(scale_b) == s_sz
+                writer._write_at(blob_abs + int(entries[e][doff_key]) - blob_rel, data_b)
+                writer._write_at(blob_abs + int(entries[e][soff_key]) - blob_rel, scale_b)
+            elif not use_ue5m3:
+                data_b, scale_b = encode_mxfp3_from_native(raw_list[e][0], raw_list[e][1], map_arr)
+                d_sz, s_sz, _ = expert_matrix_payload_sizes(int(entries[e][dt_key]), N, K)
+                assert len(data_b) == d_sz and len(scale_b) == s_sz
+                writer._write_at(blob_abs + int(entries[e][doff_key]) - blob_rel, data_b)
+                writer._write_at(blob_abs + int(entries[e][soff_key]) - blob_rel, scale_b)
+            else:
+                mx3_indices.append(e)
+        if use_ue5m3 and mx3_indices:
+            BATCH = 32
+            for b0 in range(0, len(mx3_indices), BATCH):
+                chunk_idx = mx3_indices[b0:b0 + BATCH]
+                batch_raw = [raw_list[e] for e in chunk_idx]
+                packed_list = encode_mxfp3_ue5m3_batch(batch_raw, lut, lsc)
+                for e, (data_b, scale_b) in zip(chunk_idx, packed_list):
+                    d_sz, s_sz, _ = expert_matrix_payload_sizes(int(entries[e][dt_key]), N, K)
+                    assert len(data_b) == d_sz and len(scale_b) == s_sz
+                    writer._write_at(blob_abs + int(entries[e][doff_key]) - blob_rel, data_b)
+                    writer._write_at(blob_abs + int(entries[e][soff_key]) - blob_rel, scale_b)
+
+    _write_matrix_list(raw_w1, mxfp4_w1, lut1, scale1, map1, (N1, K1),
+                       group["w1_abs"], group["w1_rel"], True)
+    _write_matrix_list(raw_w2, mxfp4_w2, lut2, scale2, map2, (N2, K2),
+                       group["w2_abs"], group["w2_rel"], False)
     writer.finish_moe_group(entries.tobytes())
 
     info = {
@@ -306,7 +328,7 @@ def build_full_jobs(store, cfg: MchkConfig):
             vd = cfg.gdp_num_v_heads * cfg.gdp_num_householder * cfg.gdp_v_head_dim
             od = cfg.gdp_num_v_heads * cfg.gdp_v_head_dim
             wq_shape = store.shape(L + "attention.wq.weight")
-            arr(f"{p}.gdp.wqkv_gate", MchkDType.MXFP4, (qk + kd + vd + od, wq_shape[1]),
+            arr(f"{p}.gdp.wqkv_gate", MchkDType.INT8_BLK32, (qk + kd + vd + od, wq_shape[1]),
                 [L + f"attention.{x}.weight" for x in ("wq", "wk", "wv", "wo_gate")])
             arr(f"{p}.gdp.w_decay_beta", MchkDType.F16,
                 (cfg.gdp_num_v_heads * (1 + cfg.gdp_num_householder), wq_shape[1]),
@@ -322,7 +344,7 @@ def build_full_jobs(store, cfg: MchkConfig):
                 store.shape(L + "attention.o_norm.weight"),
                 [L + "attention.o_norm.weight"])
             wo_shape = store.shape(L + "attention.wo.weight")
-            arr(f"{p}.gdp.wo", MchkDType.MXFP4, wo_shape, [L + "attention.wo.weight"])
+            arr(f"{p}.gdp.wo", MchkDType.INT8_BLK32, wo_shape, [L + "attention.wo.weight"])
         elif cfg.block_mixer_type[b] == MchkMixerType.DSA:
             Hd = cfg.dsa_num_heads * cfg.dsa_head_dim
             d = cfg.dsa_head_dim
@@ -367,9 +389,9 @@ def build_full_jobs(store, cfg: MchkConfig):
                 arr(f"{p}.ffn_conn.{canon}", MchkDType.F32,
                     store.shape(Ld + "ffn_connection." + src),
                     [Ld + "ffn_connection." + src])
-            arr(f"{p}.ffn.w1", MchkDType.MXFP4,
+            arr(f"{p}.ffn.w1", MchkDType.INT8_BLK32,
                 store.shape(Ld + "ffn.ffn.w1.weight"), [Ld + "ffn.ffn.w1.weight"])
-            arr(f"{p}.ffn.w2", MchkDType.MXFP4,
+            arr(f"{p}.ffn.w2", MchkDType.INT8_BLK32,
                 store.shape(Ld + "ffn.ffn.w2.weight"), [Ld + "ffn.ffn.w2.weight"])
         elif cfg.block_ffn_type[b] == MchkFfnType.MOE:
             mp = f"{p}.moe"
@@ -400,10 +422,10 @@ def build_full_jobs(store, cfg: MchkConfig):
             arr(f"{mp}.expert_norm.weight", MchkDType.F32,
                 store.shape(L + "routed_expert_norm.weight"),
                 [L + "routed_expert_norm.weight"])
-            arr(f"{mp}.shared.w1", MchkDType.MXFP4,
+            arr(f"{mp}.shared.w1", MchkDType.INT8_BLK32,
                 store.shape(L + "shared_experts.w1.weight"),
                 [L + "shared_experts.w1.weight"])
-            arr(f"{mp}.shared.w2", MchkDType.MXFP4,
+            arr(f"{mp}.shared.w2", MchkDType.INT8_BLK32,
                 store.shape(L + "shared_experts.w2.weight"),
                 [L + "shared_experts.w2.weight"])
             # routed expert group (table + blobs)
@@ -477,10 +499,10 @@ def build_full_jobs(store, cfg: MchkConfig):
     arr("mtp.moe.expert_norm.weight", MchkDType.F32,
         store.shape(has_ml + "routed_expert_norm.weight"),
         [has_ml + "routed_expert_norm.weight"])
-    arr("mtp.moe.shared.w1", MchkDType.MXFP4,
+    arr("mtp.moe.shared.w1", MchkDType.INT8_BLK32,
         store.shape(has_ml + "shared_experts.w1.weight"),
         [has_ml + "shared_experts.w1.weight"])
-    arr("mtp.moe.shared.w2", MchkDType.MXFP4,
+    arr("mtp.moe.shared.w2", MchkDType.INT8_BLK32,
         store.shape(has_ml + "shared_experts.w2.weight"),
         [has_ml + "shared_experts.w2.weight"])
     ex0_w1 = store.shape(has_ml + "experts.0.w1.weight")
@@ -504,13 +526,15 @@ def build_full_jobs(store, cfg: MchkConfig):
         arr(f"{p}.attention_norm.weight", MchkDType.F32,
             store.shape(V + "attention_norm.weight"), [V + "attention_norm.weight"])
         for w in ("wq", "wk", "wv", "wo"):
-            arr(f"{p}.attention.{w}.weight", MchkDType.MXFP4,
-                store.shape(V + f"attention.{w}.weight"), [V + f"attention.{w}.weight"])
+            arr(f"{p}.attention.{w}.weight", MchkDType.MXFP3,
+                store.shape(V + f"attention.{w}.weight"), [V + f"attention.{w}.weight"],
+                flags=MCHK_FLAG_UE5M3_SCALE)
         arr(f"{p}.ffn_norm.weight", MchkDType.F32,
             store.shape(V + "ffn_norm.weight"), [V + "ffn_norm.weight"])
         for w in ("w1", "w2", "w3"):
-            arr(f"{p}.feed_forward.{w}.weight", MchkDType.MXFP4,
-                store.shape(V + f"feed_forward.{w}.weight"), [V + f"feed_forward.{w}.weight"])
+            arr(f"{p}.feed_forward.{w}.weight", MchkDType.MXFP3,
+                store.shape(V + f"feed_forward.{w}.weight"), [V + f"feed_forward.{w}.weight"],
+                flags=MCHK_FLAG_UE5M3_SCALE)
     arr("vit.pre_proj_norm.weight", MchkDType.F32,
         store.shape("pre_mm_projector_norm.weight"), ["pre_mm_projector_norm.weight"])
     arr("vit.patch_merger", MchkDType.F16,
@@ -538,7 +562,10 @@ def load_fused_float32(store, keys: Sequence[str]) -> torch.Tensor:
 
 def quantize_matrix_bytes(w: np.ndarray, dtype: int, flags: int = 0):
     if dtype == MchkDType.MXFP4:
-        nib, sc = quantize_mxfp4_matrix(w)
+        if flags & MCHK_FLAG_UE5M3_SCALE:
+            nib, sc = quantize_mxfp4_ue5m3_matrix(w)
+        else:
+            nib, sc = quantize_mxfp4_matrix(w)
         return pack_mxfp4_data_scales(nib, sc)
     if dtype == MchkDType.INT8_BLK32:
         return quantize_int8_blk32_matrix(w)
@@ -621,8 +648,13 @@ def write_full_tensor_job(writer: MchkWriter, job: PackJob, store) -> None:
     t = load_fused_float32(store, job.src_keys)
     assert tuple(t.shape) == tuple(job.shape), (job.name, t.shape, job.shape)
     w = t.numpy().astype(np.float32, copy=False)
-    data, scales = quantize_matrix_bytes(w, job.dtype, job.flags)
-    writer.add_tensor(job.name, job.dtype, job.shape, data, scales, flags=job.flags)
+    if job.dtype == MchkDType.MXFP3:
+        data, scales, lut, lut_scale = quantize_mxfp3_ue5m3_matrix(w)
+        writer.add_tensor(job.name, job.dtype, job.shape, data, scales,
+                          flags=job.flags, lut=lut, lut_scale=lut_scale)
+    else:
+        data, scales = quantize_matrix_bytes(w, job.dtype, job.flags)
+        writer.add_tensor(job.name, job.dtype, job.shape, data, scales, flags=job.flags)
 
 
 def compute_pack_strategy(jobs: Sequence[PackJob], moe_blocks: Sequence[int],
@@ -672,9 +704,9 @@ def compute_pack_strategy(jobs: Sequence[PackJob], moe_blocks: Sequence[int],
             pos = li / 27.0
             early_late = 1.0 + 0.55 * np.exp(-pos / 0.12) + 0.55 * np.exp(-(1.0 - pos) / 0.12)
         else:
-            early_late = 1.15  # MTP drafter sensitivity
+            early_late = 1.60  # MTP drafter sensitivity (higher speculative acceptance!)
         for which in (0, 1):
-            proj = 1.25 if which == 1 else 1.0  # w2 down-projection priority
+            proj = 1.30 if which == 1 else 1.0  # w2 down-projection priority
             layer_proj = early_late * proj
             base = layer_proj * cal
             for e in range(E):
@@ -822,7 +854,8 @@ def pack_full(args) -> dict:
                 writer, job.prefix, raw_w1, raw_w2, job.w1_shape, job.w2_shape,
                 strategy["flags_w1"][li], strategy["flags_w2"][li],
                 expert_weight_w1=strategy["exp_weights_w1"][li],
-                expert_weight_w2=strategy["exp_weights_w2"][li])
+                expert_weight_w2=strategy["exp_weights_w2"][li],
+                use_ue5m3=True)
             del raw_w1, raw_w2
             moe_infos.append(info)
             moe_job_idx += 1

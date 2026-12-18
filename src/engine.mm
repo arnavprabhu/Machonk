@@ -585,6 +585,7 @@ struct Engine::Impl {
                 if (!(bw.ffn_ret = req(p + ".ffn_conn.retention_logit"))) return false;
                 if (!(bw.shortcut_read = req(p + ".moe.shortcut_read_logit"))) return false;
                 if (!resolve_moe(p + ".moe", bw.moe)) return false;
+                bw.shortcut_norm = bw.moe.shortcut_norm;
             } else if (bw.ffn_type != MCHK_FFN_NONE) {
                 if (err) *err = "bad ffn type for block " + std::to_string(b);
                 return false;

@@ -61,6 +61,7 @@ MCHK_FLAG_NONE = 0
 MCHK_FLAG_FP8_SCALE = 1 << 0
 MCHK_FLAG_PER_ROW_SCALE = 1 << 1
 MCHK_FLAG_TRANSPOSED = 1 << 2
+MCHK_FLAG_UE5M3_SCALE = 1 << 3
 
 
 class MchkMixerType(enum.IntEnum):
@@ -672,9 +673,11 @@ def unpack_mxfp4_native(weight_u8: np.ndarray, scale_u8: np.ndarray):
     return (vals * sc[..., None]).reshape(N, K).astype(np.float32)
 
 
-def dequant_mxfp4_tiles(data_bytes: bytes, scale_bytes: bytes, N: int, K: int) -> np.ndarray:
+def dequant_mxfp4_tiles(data_bytes: bytes, scale_bytes: bytes, N: int, K: int,
+                        flags: int = 0) -> np.ndarray:
     nib = unpack_nibbles_from_tiles(data_bytes, N, K)
-    sc = ue8m0_to_float(scales_tile_unswizzle(scale_bytes, N, K))
+    sc_u8 = scales_tile_unswizzle(scale_bytes, N, K)
+    sc = ue5m3_to_float(sc_u8) if (flags & MCHK_FLAG_UE5M3_SCALE) else ue8m0_to_float(sc_u8)
     vals = E2M1_VALS[nib].reshape(N, K // 32, 32)
     return (vals * sc[..., None]).reshape(N, K).astype(np.float32)
 
@@ -892,11 +895,12 @@ def decode_mxfp3_codes(data_bytes: bytes, N: int, K: int) -> np.ndarray:
 
 
 def dequant_mxfp3_tiles(data_bytes: bytes, scale_bytes: bytes, N: int, K: int,
-                        lut: Sequence[int], lut_scale: float) -> np.ndarray:
+                        lut: Sequence[int], lut_scale: float, flags: int = 0) -> np.ndarray:
     codes = decode_mxfp3_codes(data_bytes, N, K)
     lut_f = np.asarray(lut, dtype=np.float32)
     vals = (lut_f[codes] * np.float32(lut_scale)).reshape(N, K // 32, 32)
-    sc = ue8m0_to_float(scales_tile_unswizzle(scale_bytes, N, K))
+    sc_u8 = scales_tile_unswizzle(scale_bytes, N, K)
+    sc = ue5m3_to_float(sc_u8) if (flags & MCHK_FLAG_UE5M3_SCALE) else ue8m0_to_float(sc_u8)
     return (vals * sc[..., None]).reshape(N, K).astype(np.float32)
 
 
@@ -916,6 +920,409 @@ def encode_mxfp3_from_native(weight_u8: np.ndarray, scale_u8: np.ndarray,
     nibbles[:, 0::2] = weight_u8 & 0x0F
     nibbles[:, 1::2] = weight_u8 >> 4
     return encode_mxfp3_from_nibbles(nibbles, scale_u8, nibble_to_code)
+
+
+# ---------------------------------------------------------------------------
+# UE5M3 block-scale codecs (unsigned 5-bit exp bias=23 + 3-bit mantissa)
+# Bit-exact with MSL mchk_ue5m3_to_float: e==0 -> 0; else (1 + m/8)*2^(e-23)
+# ---------------------------------------------------------------------------
+def float_to_ue5m3(x: np.ndarray) -> np.ndarray:
+    x = np.maximum(np.asarray(x, dtype=np.float32), 0.0)
+    out = np.zeros(x.shape, dtype=np.uint8)
+    nz = x > 0
+    if not np.any(nz):
+        return out
+    v = x[nz]
+    exp = np.floor(np.log2(v)).astype(np.int32)
+    mant = np.rint((v / np.ldexp(np.float32(1.0), exp) - 1.0) * 8.0).astype(np.int32)
+    carry = mant >= 8
+    exp = np.where(carry, exp + 1, exp)
+    mant = np.where(carry, 0, mant)
+    eb = exp + 23
+    under = eb <= 0
+    over = eb >= 31
+    eb = np.clip(eb, 1, 31)
+    mant = np.where(over, 7, np.clip(mant, 0, 7))
+    out[nz] = np.where(under, 0, (eb << 3) | mant).astype(np.uint8)
+    return out
+
+
+def ue5m3_to_float(b: np.ndarray) -> np.ndarray:
+    b = np.asarray(b, dtype=np.uint32)
+    e = b >> 3
+    m = b & 7
+    bits = np.where(e == 0, np.uint32(0), ((e + np.uint32(104)) << np.uint32(23)) | (m << np.uint32(20)))
+    return bits.view(np.float32)
+
+
+def _get_mps_device():
+    try:
+        import torch
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+    except Exception:
+        pass
+    return None
+
+
+def _torch_float_to_ue5m3(x):
+    import torch
+    x = torch.clamp(x, min=0.0)
+    nz = x > 0
+    safe = torch.where(nz, x, torch.ones_like(x))
+    exp = torch.floor(torch.log2(safe)).to(torch.int32)
+    mant = torch.round((safe / torch.ldexp(torch.ones_like(safe), exp) - 1.0) * 8.0).to(torch.int32)
+    carry = mant >= 8
+    exp = torch.where(carry, exp + 1, exp)
+    mant = torch.where(carry, torch.zeros_like(mant), mant)
+    eb = exp + 23
+    under = (eb <= 0) | (~nz)
+    over = eb >= 31
+    eb = torch.clamp(eb, 1, 31)
+    mant = torch.where(over, torch.full_like(mant, 7), torch.clamp(mant, 0, 7))
+    return torch.where(under, torch.zeros_like(eb), (eb << 3) | mant).to(torch.uint8)
+
+
+def _torch_ue5m3_to_f32(b):
+    import torch
+    bi = b.to(torch.int32)
+    e = bi >> 3
+    m = bi & 7
+    val = torch.ldexp(1.0 + m.to(torch.float32) * 0.125, e - 23)
+    return torch.where(e == 0, torch.zeros_like(val), val)
+
+
+def _torch_ue8m0_to_f32(s):
+    import torch
+    return torch.where(s == 0, torch.zeros_like(s, dtype=torch.float32),
+                       torch.ldexp(torch.ones_like(s, dtype=torch.float32), s.to(torch.int32) - 127))
+
+
+def quantize_mxfp4_ue5m3_matrix(w: np.ndarray,
+                                mults: Sequence[float] = (0.74, 0.80, 0.86, 0.92, 0.98, 1.04, 1.12, 1.20)):
+    """Quantize float32 [N,K] to MXFP4 (E2M1) with MSE-optimal UE5M3 block scales."""
+    w = np.asarray(w, dtype=np.float32)
+    if w.ndim != 2 or w.shape[0] % 32 or w.shape[1] % 32:
+        raise ValueError(f"MXFP4 requires 2D matrix N,K % 32 == 0, got {w.shape}")
+    N, K = w.shape
+    dev = _get_mps_device()
+    if dev is not None:
+        import torch
+        pos_vals = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32, device=dev)
+        pos_mids = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float32, device=dev)
+        wb = torch.from_numpy(np.ascontiguousarray(w)).to(dev).view(N, K // 32, 32)
+        amax = wb.abs().amax(dim=-1)
+        best_err = torch.full(amax.shape, float("inf"), dtype=torch.float32, device=dev)
+        best_sc = torch.zeros(amax.shape, dtype=torch.uint8, device=dev)
+        best_nib = torch.zeros(wb.shape, dtype=torch.uint8, device=dev)
+        sign_bit = (wb < 0).to(torch.uint8) << 3
+        abs_wb = wb.abs()
+        for mult in mults:
+            sc_u8 = _torch_float_to_ue5m3(amax * (mult / 6.0))
+            sc_f = _torch_ue5m3_to_f32(sc_u8)
+            inv = torch.where(sc_f > 0, 1.0 / torch.where(sc_f > 0, sc_f, torch.ones_like(sc_f)),
+                              torch.zeros_like(sc_f))
+            mag_idx = torch.bucketize(abs_wb * inv.unsqueeze(-1), pos_mids)
+            dq_mag = pos_vals[mag_idx] * sc_f.unsqueeze(-1)
+            err = ((abs_wb - dq_mag) ** 2).mean(dim=-1)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_sc = torch.where(better, sc_u8, best_sc)
+            nib = (sign_bit | mag_idx.to(torch.uint8))
+            nib = torch.where(mag_idx == 0, torch.zeros_like(nib), nib)
+            best_nib = torch.where(better.unsqueeze(-1), nib, best_nib)
+        nib_np = best_nib.view(N, K).cpu().numpy()
+        sc_np = best_sc.cpu().numpy()
+        return nib_np, sc_np
+
+    wb = w.reshape(N, K // 32, 32)
+    amax = np.max(np.abs(wb), axis=-1)
+    best_err = np.full(amax.shape, np.inf, dtype=np.float32)
+    best_sc = np.zeros(amax.shape, dtype=np.uint8)
+    best_nib = np.zeros(wb.shape, dtype=np.uint8)
+    for mult in mults:
+        sc_u8 = float_to_ue5m3(amax * (mult / 6.0))
+        sc_f = ue5m3_to_float(sc_u8)
+        inv = np.where(sc_f > 0, 1.0 / np.where(sc_f > 0, sc_f, 1.0), 0.0)
+        nib = quantize_to_e2m1_nibbles(wb * inv[..., None])
+        dq = E2M1_VALS[nib] * sc_f[..., None]
+        err = np.mean((wb - dq) ** 2, axis=-1)
+        better = err < best_err
+        best_err = np.where(better, err, best_err)
+        best_sc = np.where(better, sc_u8, best_sc)
+        best_nib = np.where(better[..., None], nib, best_nib)
+    return best_nib.reshape(N, K), best_sc.reshape(N, K // 32)
+
+
+def fit_mxfp3_ue5m3_lut_from_raw(raw_list: Sequence[Tuple[np.ndarray, np.ndarray]],
+                                 exp_weights: Optional[np.ndarray] = None,
+                                 sample_experts: int = 48) -> Tuple[np.ndarray, float, dict]:
+    """Fit per-layer 8-entry int8 LUT for UE5M3 block-rescaled Bit-Sliced MXFP3.
+
+    Evaluates candidate LUTs (Free Lloyd-Max on block-normalized weights,
+    zero-pinned Lloyd-Max, and E2M1-log-aligned zero-exact LUT) under actual
+    UE5M3 + scale-search MSE on a weighted sample of experts and picks the best.
+    """
+    E = len(raw_list)
+    ew = np.ones(E, dtype=np.float64) if exp_weights is None else np.asarray(exp_weights, dtype=np.float64)
+    order = np.argsort(-ew)[:min(E, sample_experts)]
+
+    norm_chunks = []
+    sample_blocks = []
+    for ei in order[:min(len(order), 16)]:
+        w_f = unpack_mxfp4_native(raw_list[ei][0], raw_list[ei][1])
+        N, K = w_f.shape
+        wb = w_f.reshape(N, K // 32, 32)
+        amax = np.max(np.abs(wb), axis=-1)
+        nz = amax > 0
+        if np.any(nz):
+            nv = (wb[nz] / amax[nz][..., None]).ravel()
+            # Subsample evenly so fitting stays < 0.2s per layer
+            step = max(1, nv.size // 200000)
+            norm_chunks.append(nv[::step])
+        if len(sample_blocks) < 6:
+            sample_blocks.append(wb)
+    norm_vals = np.concatenate(norm_chunks) if norm_chunks else np.linspace(-1.0, 1.0, 1000, dtype=np.float32)
+
+    candidates = []
+    # Candidate 1: Free Lloyd-Max seeded with asymmetric log spacing
+    c1 = np.array([-1.0, -0.60, -0.30, -0.04, 0.13, 0.30, 0.60, 1.0], dtype=np.float32)
+    for _ in range(18):
+        mids = 0.5 * (c1[:-1] + c1[1:])
+        ic = np.searchsorted(mids, norm_vals)
+        for k in range(8):
+            mk = (ic == k)
+            if np.any(mk):
+                c1[k] = norm_vals[mk].mean()
+    c1_max = max(float(np.max(np.abs(c1))), 1e-6)
+    candidates.append(np.clip(np.rint(c1 / c1_max * 127.0), -127, 127).astype(np.int8))
+
+    # Candidate 2: Zero-pinned Lloyd-Max
+    c2 = np.array([-1.0, -0.58, -0.29, 0.0, 0.14, 0.31, 0.60, 1.0], dtype=np.float32)
+    for _ in range(18):
+        mids = 0.5 * (c2[:-1] + c2[1:])
+        ic = np.searchsorted(mids, norm_vals)
+        for k in range(8):
+            if k == 3:
+                c2[k] = 0.0
+                continue
+            mk = (ic == k)
+            if np.any(mk):
+                c2[k] = norm_vals[mk].mean()
+    c2_max = max(float(np.max(np.abs(c2))), 1e-6)
+    candidates.append(np.clip(np.rint(c2 / c2_max * 127.0), -127, 127).astype(np.int8))
+
+    # Candidate 3: E2M1-log-aligned with exact 0
+    candidates.append(np.array([-127, -74, -38, 0, 16, 38, 74, 127], dtype=np.int8))
+
+    # Pick candidate with lowest actual UE5M3+scale-search MSE on sample_blocks
+    eval_wb = np.concatenate(sample_blocks, axis=0)
+    eval_amax = np.max(np.abs(eval_wb), axis=-1)
+    energy = float(np.mean(eval_wb ** 2)) + 1e-30
+    best_lut = candidates[0]
+    best_rel_mse = float("inf")
+    dev = _get_mps_device()
+    if dev is not None:
+        import torch
+        wb_t = torch.from_numpy(eval_wb).to(dev)
+        am_t = torch.from_numpy(eval_amax).to(dev)
+        for lut_i8 in candidates:
+            ln = torch.tensor(lut_i8.astype(np.float32) / 127.0, device=dev)
+            mids = 0.5 * (ln[:-1] + ln[1:])
+            berr = torch.full(am_t.shape, float("inf"), device=dev)
+            for mult in (0.80, 0.90, 1.00, 1.12, 1.24):
+                sc_u8 = _torch_float_to_ue5m3(am_t * mult)
+                sc_f = _torch_ue5m3_to_f32(sc_u8)
+                inv = torch.where(sc_f > 0, 1.0 / torch.where(sc_f > 0, sc_f, torch.ones_like(sc_f)),
+                                  torch.zeros_like(sc_f))
+                codes = torch.bucketize(wb_t * inv.unsqueeze(-1), mids).to(torch.int32)
+                dq = ln[codes] * sc_f.unsqueeze(-1)
+                err = ((wb_t - dq) ** 2).mean(dim=-1)
+                berr = torch.minimum(berr, err)
+            rel_mse = float(berr.mean().item()) / energy
+            if rel_mse < best_rel_mse:
+                best_rel_mse = rel_mse
+                best_lut = lut_i8
+    else:
+        for lut_i8 in candidates:
+            ln = lut_i8.astype(np.float32) / 127.0
+            mids = 0.5 * (ln[:-1] + ln[1:])
+            berr = np.full(eval_amax.shape, np.inf, dtype=np.float32)
+            for mult in (0.80, 0.90, 1.00, 1.12, 1.24):
+                sc_u8 = float_to_ue5m3(eval_amax * mult)
+                sc_f = ue5m3_to_float(sc_u8)
+                inv = np.where(sc_f > 0, 1.0 / np.where(sc_f > 0, sc_f, 1.0), 0.0)
+                codes = np.searchsorted(mids, eval_wb * inv[..., None])
+                dq = ln[codes] * sc_f[..., None]
+                err = np.mean((eval_wb - dq) ** 2, axis=-1)
+                berr = np.minimum(berr, err)
+            rel_mse = float(np.mean(berr)) / energy
+            if rel_mse < best_rel_mse:
+                best_rel_mse = rel_mse
+                best_lut = lut_i8
+
+    lut_scale = 1.0 / 127.0
+    stats = {"rel_mse": best_rel_mse, "lut": [int(x) for x in best_lut]}
+    return best_lut.astype(np.int8), float(lut_scale), stats
+
+
+def encode_mxfp3_ue5m3_batch(raw_batch: Sequence[Tuple[np.ndarray, np.ndarray]],
+                             lut_i8: np.ndarray,
+                             lut_scale: float,
+                             mults: Sequence[float] = (0.82, 0.91, 1.00, 1.10, 1.22)):
+    """Convert a batch of native MXFP4 (weight_u8, scale_u8) to Bit-Sliced MXFP3 with UE5M3 scales.
+
+    Uses MPS GPU for scale search AND bit-slicing when available (fast + bit-exact).
+    Returns list of (data_bytes, scale_bytes) matching raw_batch.
+    """
+    if not raw_batch:
+        return []
+    B = len(raw_batch)
+    N, Kh = raw_batch[0][0].shape
+    K = Kh * 2
+    nt, kt = N // 32, K // 32
+    dev = _get_mps_device()
+    if dev is not None:
+        import torch
+        e2m1_t = torch.tensor(E2M1_VALS, dtype=torch.float32, device=dev)
+        lut_f = torch.tensor(lut_i8.astype(np.float32) * np.float32(lut_scale), dtype=torch.float32, device=dev)
+        mids = 0.5 * (lut_f[:-1] + lut_f[1:])
+
+        w_stack = torch.from_numpy(np.stack([r[0] for r in raw_batch], axis=0)).to(dev)  # [B, N, K/2]
+        s_stack = torch.from_numpy(np.stack([r[1] for r in raw_batch], axis=0)).to(dev)  # [B, N, K/32]
+        nib = torch.empty((B, N, K), dtype=torch.int32, device=dev)
+        nib[..., 0::2] = (w_stack & 0x0F).to(torch.int32)
+        nib[..., 1::2] = (w_stack >> 4).to(torch.int32)
+        wb = e2m1_t[nib].view(B, N, kt, 32) * _torch_ue8m0_to_f32(s_stack).unsqueeze(-1)
+        amax = wb.abs().amax(dim=-1)
+
+        best_err = torch.full((B, N, kt), float("inf"), dtype=torch.float32, device=dev)
+        best_sc = torch.zeros((B, N, kt), dtype=torch.uint8, device=dev)
+        best_codes = torch.zeros((B, N, kt, 32), dtype=torch.uint8, device=dev)
+        for mult in mults:
+            sc_u8 = _torch_float_to_ue5m3(amax * mult)
+            sc_f = _torch_ue5m3_to_f32(sc_u8)
+            inv = torch.where(sc_f > 0, 1.0 / torch.where(sc_f > 0, sc_f, torch.ones_like(sc_f)),
+                              torch.zeros_like(sc_f))
+            codes = torch.bucketize(wb * inv.unsqueeze(-1), mids).to(torch.uint8)
+            dq = lut_f[codes.to(torch.int32)] * sc_f.unsqueeze(-1)
+            err = ((wb - dq) ** 2).mean(dim=-1)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_sc = torch.where(better, sc_u8, best_sc)
+            best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+
+        # Bit-slice on GPU directly into [B, nt, kt, 96] int32 (bitwise exact with encode_mxfp3_from_codes!)
+        c = best_codes.view(B, nt, 32, kt, 32).permute(0, 1, 3, 2, 4).to(torch.int32)  # [B,nt,kt,32,32]
+        lo2 = c & 3
+        hi1 = (c >> 2) & 1
+        lo_shift = (2 * torch.arange(16, dtype=torch.int32, device=dev)).view(1, 1, 1, 1, 1, 16)
+        lo_parts = lo2.view(B, nt, kt, 32, 2, 16) << lo_shift
+        # Sum of disjoint shifted 2-bit fields == bitwise OR (safe in int32 via int64 sum -> uint32!)
+        lo_u32 = lo_parts.to(torch.int64).sum(dim=-1).view(B, nt, kt, 64)
+        hi_shift = torch.arange(32, dtype=torch.int64, device=dev).view(1, 1, 1, 1, 32)
+        hi_u32 = (hi1.to(torch.int64) << hi_shift).sum(dim=-1)  # [B, nt, kt, 32]
+        tiles_u32 = torch.cat([lo_u32, hi_u32], dim=-1).cpu().numpy().astype("<u4")
+        sc_swz = best_sc.view(B, nt, 32, kt).permute(0, 1, 3, 2).contiguous().cpu().numpy()
+        out = []
+        for bi in range(B):
+            out.append((np.ascontiguousarray(tiles_u32[bi]).tobytes(),
+                        np.ascontiguousarray(sc_swz[bi]).tobytes()))
+        return out
+
+    # CPU fallback
+    lut_f = lut_i8.astype(np.float32) * np.float32(lut_scale)
+    mids = 0.5 * (lut_f[:-1] + lut_f[1:])
+    out = []
+    for w_u8, s_u8 in raw_batch:
+        w_f = unpack_mxfp4_native(w_u8, s_u8)
+        wb = w_f.reshape(N, kt, 32)
+        amax = np.max(np.abs(wb), axis=-1)
+        best_err = np.full(amax.shape, np.inf, dtype=np.float32)
+        best_sc = np.zeros(amax.shape, dtype=np.uint8)
+        best_codes = np.zeros(wb.shape, dtype=np.uint8)
+        for mult in mults:
+            sc_u8 = float_to_ue5m3(amax * mult)
+            sc_f = ue5m3_to_float(sc_u8)
+            inv = np.where(sc_f > 0, 1.0 / np.where(sc_f > 0, sc_f, 1.0), 0.0)
+            codes = np.searchsorted(mids, wb * inv[..., None]).astype(np.uint8)
+            dq = lut_f[codes] * sc_f[..., None]
+            err = np.mean((wb - dq) ** 2, axis=-1)
+            better = err < best_err
+            best_err = np.where(better, err, best_err)
+            best_sc = np.where(better, sc_u8, best_sc)
+            best_codes = np.where(better[..., None], codes, best_codes)
+        out.append(encode_mxfp3_from_codes(best_codes.reshape(N, K), best_sc.reshape(N, kt)))
+    return out
+
+
+def quantize_mxfp3_ue5m3_matrix(w: np.ndarray,
+                                mults: Sequence[float] = (0.78, 0.86, 0.93, 1.00, 1.09, 1.19, 1.30)):
+    """Quantize float32 [N,K] directly to Bit-Sliced MXFP3 with UE5M3 block scales."""
+    w = np.asarray(w, dtype=np.float32)
+    N, K = w.shape
+    kt = K // 32
+    wb = w.reshape(N, kt, 32)
+    amax = np.max(np.abs(wb), axis=-1)
+    nz = amax > 0
+    nv = (wb[nz] / amax[nz][..., None]).ravel() if np.any(nz) else np.linspace(-1.0, 1.0, 256, dtype=np.float32)
+    step = max(1, nv.size // 200000)
+    nv = nv[::step]
+    c = np.array([-1.0, -0.58, -0.29, 0.0, 0.14, 0.31, 0.60, 1.0], dtype=np.float32)
+    for _ in range(15):
+        mids = 0.5 * (c[:-1] + c[1:])
+        ic = np.searchsorted(mids, nv)
+        for k in range(8):
+            mk = (ic == k)
+            if np.any(mk):
+                c[k] = nv[mk].mean()
+    c_max = max(float(np.max(np.abs(c))), 1e-6)
+    lut_i8 = np.clip(np.rint(c / c_max * 127.0), -127, 127).astype(np.int8)
+    lut_scale = 1.0 / 127.0
+    lut_f = lut_i8.astype(np.float32) * np.float32(lut_scale)
+    mids = 0.5 * (lut_f[:-1] + lut_f[1:])
+
+    dev = _get_mps_device()
+    if dev is not None:
+        import torch
+        wb_t = torch.from_numpy(np.ascontiguousarray(wb)).to(dev)
+        am_t = torch.from_numpy(np.ascontiguousarray(amax)).to(dev)
+        lf_t = torch.tensor(lut_f, dtype=torch.float32, device=dev)
+        md_t = torch.tensor(mids, dtype=torch.float32, device=dev)
+        berr = torch.full(am_t.shape, float("inf"), device=dev)
+        bsc = torch.zeros(am_t.shape, dtype=torch.uint8, device=dev)
+        bcodes = torch.zeros(wb_t.shape, dtype=torch.uint8, device=dev)
+        for mult in mults:
+            sc_u8 = _torch_float_to_ue5m3(am_t * mult)
+            sc_f = _torch_ue5m3_to_f32(sc_u8)
+            inv = torch.where(sc_f > 0, 1.0 / torch.where(sc_f > 0, sc_f, torch.ones_like(sc_f)),
+                              torch.zeros_like(sc_f))
+            codes = torch.bucketize(wb_t * inv.unsqueeze(-1), md_t).to(torch.uint8)
+            dq = lf_t[codes.to(torch.int32)] * sc_f.unsqueeze(-1)
+            err = ((wb_t - dq) ** 2).mean(dim=-1)
+            better = err < berr
+            berr = torch.where(better, err, berr)
+            bsc = torch.where(better, sc_u8, bsc)
+            bcodes = torch.where(better.unsqueeze(-1), codes, bcodes)
+        data_b, scale_b = encode_mxfp3_from_codes(bcodes.view(N, K).cpu().numpy(), bsc.cpu().numpy())
+        return data_b, scale_b, lut_i8, float(lut_scale)
+
+    berr = np.full(amax.shape, np.inf, dtype=np.float32)
+    bsc = np.zeros(amax.shape, dtype=np.uint8)
+    bcodes = np.zeros(wb.shape, dtype=np.uint8)
+    for mult in mults:
+        sc_u8 = float_to_ue5m3(amax * mult)
+        sc_f = ue5m3_to_float(sc_u8)
+        inv = np.where(sc_f > 0, 1.0 / np.where(sc_f > 0, sc_f, 1.0), 0.0)
+        codes = np.searchsorted(mids, wb * inv[..., None]).astype(np.uint8)
+        dq = lut_f[codes] * sc_f[..., None]
+        err = np.mean((wb - dq) ** 2, axis=-1)
+        better = err < berr
+        berr = np.where(better, err, berr)
+        bsc = np.where(better, sc_u8, bsc)
+        bcodes = np.where(better[..., None], codes, bcodes)
+    data_b, scale_b = encode_mxfp3_from_codes(bcodes.reshape(N, K), bsc.reshape(N, kt))
+    return data_b, scale_b, lut_i8, float(lut_scale)
 
 
 def nibble_histogram_from_native(weight_u8: np.ndarray, hist: Optional[np.ndarray] = None) -> np.ndarray:
@@ -1095,7 +1502,7 @@ class MchkWriter:
     def add_moe_group(self, prefix: str, num_experts: int, w1_shape: Tuple[int, int],
                       w2_shape: Tuple[int, int], w1_sizes: Sequence[int],
                       w2_sizes: Sequence[int], lut_w1, lut_scale_w1,
-                      lut_w2, lut_scale_w2):
+                      lut_w2, lut_scale_w2, flags_w1: int = 0, flags_w2: int = 0):
         """Reserve table+w1 blob+w2 blob in one slab and return layout offsets.
 
         The caller writes payloads directly with `write_at`. Returns
@@ -1120,6 +1527,8 @@ class MchkWriter:
             "lut_scale_w1": float(lut_scale_w1),
             "lut_w2": tuple(int(v) for v in lut_w2[:8]),
             "lut_scale_w2": float(lut_scale_w2),
+            "flags_w1": int(flags_w1),
+            "flags_w2": int(flags_w2),
         }
         return self._pending_group
 
@@ -1137,13 +1546,13 @@ class MchkWriter:
             (0,) * 8, 1.0,
         )
         self._register_existing(
-            f"{prefix}.experts_w1_blob", MchkDType.MXFP3, 0,
+            f"{prefix}.experts_w1_blob", MchkDType.MXFP3, g["flags_w1"],
             (entries, int(g["w1_shape"][0]), int(g["w1_shape"][1])),
             g["w1_sid"], g["w1_rel"], g["w1_bytes"], 0, 0,
             g["lut_w1"], g["lut_scale_w1"],
         )
         self._register_existing(
-            f"{prefix}.experts_w2_blob", MchkDType.MXFP3, 0,
+            f"{prefix}.experts_w2_blob", MchkDType.MXFP3, g["flags_w2"],
             (entries, int(g["w2_shape"][0]), int(g["w2_shape"][1])),
             g["w2_sid"], g["w2_rel"], g["w2_bytes"], 0, 0,
             g["lut_w2"], g["lut_scale_w2"],
@@ -1343,10 +1752,10 @@ class MchkFile:
             return dequant_int8_row(data, scales, shape[0], shape[1], per_row)
         if d.dtype == MchkDType.MXFP4:
             assert d.ndim == 2
-            return dequant_mxfp4_tiles(data, scales, shape[0], shape[1])
+            return dequant_mxfp4_tiles(data, scales, shape[0], shape[1], flags=d.flags)
         if d.dtype == MchkDType.MXFP3:
             assert d.ndim == 2
-            return dequant_mxfp3_tiles(data, scales, shape[0], shape[1], d.lut, d.lut_scale)
+            return dequant_mxfp3_tiles(data, scales, shape[0], shape[1], d.lut, d.lut_scale, flags=d.flags)
         raise ValueError(f"cannot dequantize tensor {name} dtype {d.dtype}")
 
     def expert_entries(self, layer_prefix: str) -> np.ndarray:
@@ -1376,7 +1785,7 @@ class MchkFile:
             s_bytes = nt * kt * 32
             data = bytes(self.slab_slice(blob.slab_id, d_off, d_bytes))
             scales = bytes(self.slab_slice(blob.slab_id, s_off, s_bytes))
-            return dequant_mxfp3_tiles(data, scales, N, K, blob.lut, blob.lut_scale)
+            return dequant_mxfp3_tiles(data, scales, N, K, blob.lut, blob.lut_scale, flags=blob.flags)
         raise ValueError(f"bad expert dtype {dtype}")
 
     def close(self):
