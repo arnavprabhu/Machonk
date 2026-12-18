@@ -1188,9 +1188,10 @@ struct Engine::Impl {
     }
 
     void enc_final_readout(Ctx& ctx, uint32_t T, int cur) {
+        // wide_residual_step already computes RMSNorm(read(streams, wide_readout), norm_w).
         enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr, nullptr,
-                      wide_readout, norm_w, b_final_read, 0, nullptr, nullptr, b_final_read, 0,
-                      false, false);
+                      wide_readout, norm_w, b_target_hidden, 0, nullptr, nullptr, b_target_hidden,
+                      0, false, false);
     }
 
     // -----------------------------------------------------------------------
@@ -1575,8 +1576,6 @@ struct Engine::Impl {
             int cur = 0;
             run_target_core(ctx, (uint32_t)T, s, false, cur, nullptr);
             enc_final_readout(ctx, (uint32_t)T, cur);
-            enc_rms_f16(ctx, (uint32_t)T, D, mc.norm_eps, b_final_read, 0, norm_w,
-                        b_target_hidden, 0, 0);
             if (!is_last) {
                 // Save last min(8, T) target hidden rows for tail logits spanning chunk boundary.
                 int m = std::min(8, T);
@@ -1626,7 +1625,6 @@ struct Engine::Impl {
         int cur = 0;
         run_target_core(ctx, 1, seq_len, false, cur, nullptr);
         enc_final_readout(ctx, 1, cur);
-        enc_rms_f16(ctx, 1, D, mc.norm_eps, b_final_read, 0, norm_w, b_target_hidden, 0, 0);
         enc_lm_head(ctx, 1, b_target_hidden, 0, b_logits_last, 0);
         ctx.end();
         if (!finish_ctx(ctx, err)) return false;
@@ -1695,8 +1693,6 @@ struct Engine::Impl {
         int cur = 0;
         run_target_core(ctx, (uint32_t)T, old_seq, true, cur, nullptr);
         enc_final_readout(ctx, (uint32_t)T, cur);
-        enc_rms_f16(ctx, (uint32_t)T, D, mc.norm_eps, b_final_read, 0, norm_w, b_target_hidden, 0,
-                    0);
         enc_lm_head(ctx, (uint32_t)T, b_target_hidden, 0, b_logits_verify, 0);
         ctx.end();
         if (!finish_ctx(ctx, err)) return false;
@@ -1858,8 +1854,6 @@ struct Engine::Impl {
         blit_copy(ctx, b_streams[0], 0, d_embed, 0, (NSUInteger)stream_elems * 2);
         int cur = enc_target_blocks(ctx, (uint32_t)T, 0, false, &block_dumps);
         enc_final_readout(ctx, (uint32_t)T, cur);
-        enc_rms_f16(ctx, (uint32_t)T, D, mc.norm_eps, b_final_read, 0, norm_w, b_target_hidden, 0,
-                    0);
         // Last-token logits
         enc_lm_head(ctx, 1, b_target_hidden, (NSUInteger)(T - 1) * D, b_logits_last, 0);
         // MTP over shifted inputs (tokens[1:], final_hidden[:-1])
