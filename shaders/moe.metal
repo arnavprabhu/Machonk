@@ -145,7 +145,7 @@ kernel void moe_experts_w1_act(constant MoeExpertParams& p [[buffer(0)]],
 
     int32_t eid = topk_ids[uint64_t(t) * top_k + slot];
     if (eid < 0) {
-        inter[uint64_t(tok_slot) * N + n] = half(0.0f);
+        if (eid == -1) inter[uint64_t(tok_slot) * N + n] = half(0.0f);
         return;
     }
 
@@ -271,7 +271,7 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
     int32_t eid = topk_ids[uint64_t(t) * top_k + s];
     float w_slot = topk_weights[uint64_t(t) * top_k + s];
     if (eid < 0) {
-        if (warp == 0u && valid_n) slot_out[uint64_t(tok_slot) * N + n] = 0.0f;
+        if (eid == -1 && warp == 0u && valid_n) slot_out[uint64_t(tok_slot) * N + n] = 0.0f;
         return;
     }
 

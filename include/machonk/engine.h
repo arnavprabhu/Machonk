@@ -50,6 +50,10 @@ public:
     // Returns false with *err set on any validation failure.
     bool load(const std::string& path, id<MTLDevice> device,
               id<MTLResidencySet> residency_set, std::string* err);
+    // Loads ONLY non-routed-expert tensors into a compact MTLBuffer (~5 GB) via
+    // pread (never mmaps the full .mchk file) for SSD-offloaded MoE execution.
+    bool load_dense_only(const std::string& path, id<MTLDevice> device,
+                         id<MTLResidencySet> residency_set, std::string* err);
     id<MTLBuffer> slab_buffer(uint32_t slab_id) const;
 #endif
 
@@ -103,6 +107,21 @@ struct EngineConfig {
     bool enable_prefix_cache = false;
     std::string metallib_path;
     std::string verify_layers_dir;
+    // Shortcut MoE Async SSD Offload settings (enabled when offload_experts_path is non-empty)
+    std::string offload_experts_path;
+    double offload_cache_gb = 16.0;
+    std::string offload_mode = "shortcut"; // "shortcut", "split", or "naive"
+    int offload_io_threads = 8;
+};
+
+struct OffloadStats {
+    uint64_t total_lookups = 0;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t ssd_bytes_read = 0;
+    uint64_t cache_slots = 0;
+    uint64_t cache_bytes = 0;
+    double io_ms_total = 0.0;
 };
 
 struct SampleConfig {
@@ -184,6 +203,8 @@ public:
     int last_seq_len() const;
     uint64_t kv_cache_bytes() const;
     uint64_t state_bytes() const;
+    OffloadStats offload_stats() const;
+    void reset_offload_stats();
 #endif
 
 private:

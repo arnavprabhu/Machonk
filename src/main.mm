@@ -117,8 +117,13 @@ struct Args {
     bool prefix_cache = false;
     bool test_prefix_cache = false;
     bool test_vision = false;
+    bool bench_offload = false;
     bool help = false;
     bool verbose = false;
+    std::string offload_experts;
+    double offload_cache_gb = 16.0;
+    std::string offload_mode = "shortcut";
+    int offload_io_threads = 8;
 };
 
 void print_usage() {
@@ -164,8 +169,13 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--prefix-cache") a.prefix_cache = true;
         else if (k == "--test-prefix-cache") a.test_prefix_cache = true;
         else if (k == "--test-vision") a.test_vision = true;
+        else if (k == "--bench-offload") a.bench_offload = true;
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
+        else if (k == "--offload-experts") a.offload_experts = need("--offload-experts");
+        else if (k == "--offload-cache-gb") a.offload_cache_gb = std::atof(need("--offload-cache-gb"));
+        else if (k == "--offload-mode") a.offload_mode = need("--offload-mode");
+        else if (k == "--offload-io-threads") a.offload_io_threads = std::atoi(need("--offload-io-threads"));
         else {
             fprintf(stderr, "unknown argument: %s\n", k.c_str());
             return false;
@@ -284,7 +294,10 @@ bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
     (void)max_ws;
 
     std::string err;
-    if (!model.load(args.model_path, device, res_set, &err)) {
+    bool ok_load = args.offload_experts.empty()
+                       ? model.load(args.model_path, device, res_set, &err)
+                       : model.load_dense_only(args.model_path, device, res_set, &err);
+    if (!ok_load) {
         fprintf(stderr, "error loading model: %s\n", err.c_str());
         return false;
     }
@@ -307,6 +320,10 @@ bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
     ec.enable_prefix_cache = args.prefix_cache || args.test_prefix_cache;
     ec.metallib_path = args.metallib_path.empty() ? default_metallib_path() : args.metallib_path;
     ec.verify_layers_dir = args.verify_dir;
+    ec.offload_experts_path = args.offload_experts;
+    ec.offload_cache_gb = args.offload_cache_gb;
+    ec.offload_mode = args.offload_mode;
+    ec.offload_io_threads = args.offload_io_threads;
     if (!engine.init(&model, device, res_set, ec, &err)) {
         fprintf(stderr, "error initializing engine: %s\n", err.c_str());
         return false;
@@ -349,6 +366,7 @@ int run_generate(const Args& args) {
     std::vector<int32_t> out_ids;
     uint64_t draft_rounds = 0, accepted_drafts_total = 0, mtp_committed_total = 0;
     double t_dec0 = now_ms();
+    engine.reset_offload_stats();
     int32_t next_tok = sample_token(engine.last_logits(), V, sc, rng);
     if (args.mtp > 0) {
         while ((int)out_ids.size() < args.max_tokens) {
@@ -402,6 +420,18 @@ int run_generate(const Args& args) {
                 (double)accepted_drafts_total / (double)draft_rounds);
     }
     fprintf(stderr, "\n");
+    if (!args.offload_experts.empty()) {
+        OffloadStats os = engine.offload_stats();
+        double hit_pct = os.total_lookups ? 100.0 * (double)os.cache_hits / (double)os.total_lookups : 0.0;
+        double gpu_gib = (double)[device currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0);
+        double ssd_gb = (double)os.ssd_bytes_read / 1e9;
+        double ssd_bw = os.io_ms_total > 0.0 ? ssd_gb / (os.io_ms_total / 1e3) : 0.0;
+        fprintf(stderr,
+                "[offload] mode=%s cache=%.2fGB(%llu slots) gpu_alloc=%.2fGiB | lookups=%llu hits=%llu(%.1f%%) misses=%llu | ssd_read=%.2fGB io_ms=%.1f(%.2f GB/s)\n",
+                args.offload_mode.c_str(), os.cache_bytes / 1e9, (unsigned long long)os.cache_slots,
+                gpu_gib, (unsigned long long)os.total_lookups, (unsigned long long)os.cache_hits,
+                hit_pct, (unsigned long long)os.cache_misses, ssd_gb, os.io_ms_total, ssd_bw);
+    }
     return 0;
 }
 
@@ -733,6 +763,132 @@ int run_test_vision(const Args& args) {
     return (n_nan == 0 && rms > 1e-4 && !emb.empty()) ? 0 : 1;
 }
 
+int run_bench_offload(const Args& args) {
+    TekkenTokenizer tok;
+    std::string err;
+    if (!tok.load(args.tokenizer_path, &err)) {
+        fprintf(stderr, "error loading tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    engine.setMtpEnabled(args.mtp > 0);
+    const int32_t V = (int32_t)model.config().vocab_size;
+
+    // 1 warmup prompt (256 tokens) + 6 diverse unseen prompts (128 tokens each = 768 steady-state tokens)
+    const std::vector<std::string> prompts = {
+        "Explain how Apple Silicon unified memory, NVMe DMA, and Mixture-of-Experts asynchronous expert prefetching interact during LLM decoding:",
+        "Prove rigorously that there are infinitely many primes congruent to 3 mod 4, then explain the connection to Dirichlet characters and quadratic reciprocity:",
+        "#include <unordered_map>\n#include <list>\n// Thread-safe O(1) LRU cache and lock-free SPSC ring buffer in C++20\ntemplate <typename K, typename V>\nclass LruCache {",
+        "Compare B-trees, LSM-trees, and learned indexes for NVMe SSD key-value stores, focusing on write amplification, read latency, and cache efficiency:",
+        "Derive the Euler-Lagrange equation from Hamilton's principle of stationary action, and apply it to a double pendulum in generalized coordinates:",
+        "Design a distributed Raft consensus protocol implementation in Rust, detailing leader election, log replication, snapshotting, and network partition recovery:",
+        "Analyze the architectural tradeoffs between linear attention (state-space models), sliding-window attention, and sparse top-k attention for 1M-token contexts:"
+    };
+
+    SampleConfig sc;
+    sc.temperature = args.temperature;
+    sc.seed = args.seed;
+
+    auto run_one = [&](const std::string& ptext, int max_toks, uint64_t seed_off,
+                       double& out_tok_s, double& out_ms, double& out_accept) -> bool {
+        engine.reset();
+        engine.setMtpEnabled(args.mtp > 0);
+        std::vector<int32_t> pids = tok.encode(ptext);
+        if (!engine.prefill(pids, &err)) return false;
+        engine.reset_offload_stats();
+        uint64_t rng = sc.seed ^ seed_off;
+        int n_gen = 0;
+        uint64_t rounds = 0, committed = 0;
+        double t0 = now_ms();
+        int32_t next_tok = sample_token(engine.last_logits(), V, sc, rng);
+        if (args.mtp > 0) {
+            while (n_gen < max_toks) {
+                std::vector<int32_t> acc;
+                int nd = 0;
+                if (!engine.decode_mtp_step(next_tok, args.mtp, sc, acc, nd, &err)) return false;
+                rounds++;
+                committed += acc.size();
+                n_gen += (int)acc.size();
+                if (n_gen >= max_toks) break;
+                next_tok = sample_token(engine.last_logits(), V, sc, rng);
+            }
+        } else {
+            while (n_gen < max_toks) {
+                n_gen++;
+                if (n_gen >= max_toks) break;
+                if (!engine.decode_step(next_tok, &err)) return false;
+                next_tok = sample_token(engine.last_logits(), V, sc, rng);
+            }
+        }
+        out_ms = now_ms() - t0;
+        out_tok_s = out_ms > 0 ? (double)n_gen / (out_ms / 1e3) : 0.0;
+        out_accept = rounds > 0 ? (double)committed / (double)rounds : 1.0;
+        return true;
+    };
+
+    // Cold warmup run (256 tokens)
+    double cold_tps = 0, cold_ms = 0, cold_acc = 1.0;
+    if (!run_one(prompts[0], 256, 11ULL, cold_tps, cold_ms, cold_acc)) {
+        fprintf(stderr, "bench-offload warmup error: %s\n", err.c_str());
+        return 1;
+    }
+    OffloadStats cold_os = engine.offload_stats();
+
+    // 6 unseen steady-state prompts
+    std::vector<double> tps_list;
+    std::vector<double> acc_list;
+    uint64_t sum_look = 0, sum_hit = 0, sum_miss = 0, sum_bytes = 0;
+    double sum_io_ms = 0.0;
+    int eval_toks = (args.max_tokens > 0) ? args.max_tokens : 128;
+    for (size_t i = 1; i < prompts.size(); ++i) {
+        double tps = 0, ms = 0, acc = 1.0;
+        if (!run_one(prompts[i], eval_toks, (uint64_t)(i * 1009ULL), tps, ms, acc)) {
+            fprintf(stderr, "bench-offload prompt %zu error: %s\n", i, err.c_str());
+            return 1;
+        }
+        OffloadStats os = engine.offload_stats();
+        tps_list.push_back(tps);
+        acc_list.push_back(acc);
+        sum_look += os.total_lookups;
+        sum_hit += os.cache_hits;
+        sum_miss += os.cache_misses;
+        sum_bytes += os.ssd_bytes_read;
+        sum_io_ms += os.io_ms_total;
+    }
+    std::sort(tps_list.begin(), tps_list.end());
+    double med_tps = 0.5 * (tps_list[2] + tps_list[3]);
+    double mean_tps = 0.0;
+    for (double v : tps_list) mean_tps += v;
+    mean_tps /= (double)tps_list.size();
+    double mean_acc = 0.0;
+    for (double v : acc_list) mean_acc += v;
+    mean_acc /= (double)acc_list.size();
+
+    double gpu_gib = (double)[device currentAllocatedSize] / (1024.0 * 1024.0 * 1024.0);
+    double kv_gib = (double)engine.kv_cache_bytes() / (1024.0 * 1024.0 * 1024.0);
+    double cold_hit = cold_os.total_lookups ? 100.0 * (double)cold_os.cache_hits / (double)cold_os.total_lookups : 100.0;
+    double warm_hit = sum_look ? 100.0 * (double)sum_hit / (double)sum_look : 100.0;
+    double ssd_bw = sum_io_ms > 0.0 ? ((double)sum_bytes / 1e9) / (sum_io_ms / 1e3) : 0.0;
+
+    printf("[bench-offload] mode=%-8s mtp=%d cache=%.1fGB(%llu slots) max_seq=%d kv=%.2fGiB gpu_alloc=%.2fGiB | "
+           "COLD(256t)=%5.2f tok/s(hit=%.1f%%) | WARM_MED(6x%dt)=%5.2f tok/s (mean=%5.2f min=%5.2f max=%5.2f, a=%.2f) | "
+           "hit=%.1f%% miss=%.2f/blk ssd=%.2fGB(%.1f GB/s)\n",
+           args.offload_experts.empty() ? "in-ram" : args.offload_mode.c_str(),
+           args.mtp,
+           cold_os.cache_bytes / 1e9, (unsigned long long)cold_os.cache_slots,
+           args.max_seq_len, kv_gib, gpu_gib,
+           cold_tps, cold_hit,
+           eval_toks, med_tps, mean_tps, tps_list.front(), tps_list.back(), mean_acc,
+           warm_hit, (double)sum_miss / (double)(6 * eval_toks * 28),
+           (double)sum_bytes / 1e9, ssd_bw);
+    fflush(stdout);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -750,6 +906,7 @@ int main(int argc, char** argv) {
         if (args.dump_logits) args.prefill_logit_rows = 8;
         if (args.test_prefix_cache) return run_test_prefix_cache(args);
         if (args.test_vision) return run_test_vision(args);
+        if (args.bench_offload) return run_bench_offload(args);
         if (args.bench) return run_bench(args);
         if (args.profile) {
             MchkModel model; Engine engine;

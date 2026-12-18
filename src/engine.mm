@@ -15,12 +15,18 @@
 #include "machonk/engine.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <string>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -179,6 +185,582 @@ inline uint32_t sample_token_cpu(const float* logits, int32_t V, float temperatu
     }
     return (uint32_t)(V - 1);
 }
+
+// ---------------------------------------------------------------------------
+// Contiguous .mexp Expert Offload Store + Global SLRU Cache + F_NOCACHE Pool
+// ---------------------------------------------------------------------------
+static constexpr uint32_t MEXP_MAGIC = 0x5058454Du; // 'MEXP'
+static constexpr uint32_t MEXP_VERSION = 1u;
+static constexpr uint32_t MEXP_MAX_LAYERS = 32u;
+
+struct MexpHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t num_layers;
+    uint32_t num_experts;
+    uint32_t max_slot_bytes;
+    uint32_t reserved0;
+    uint64_t table_offset;
+    uint64_t data_offset;
+    uint64_t total_file_bytes;
+    int8_t   w1_lut[MEXP_MAX_LAYERS][8];
+    int8_t   w2_lut[MEXP_MAX_LAYERS][8];
+    float    w1_lut_scale[MEXP_MAX_LAYERS];
+    float    w2_lut_scale[MEXP_MAX_LAYERS];
+    uint32_t w1_flags[MEXP_MAX_LAYERS];
+    uint32_t w2_flags[MEXP_MAX_LAYERS];
+};
+
+struct MexpEntry {
+    uint64_t file_offset;
+    uint32_t read_bytes;
+    uint32_t w1_dtype;
+    uint32_t w2_dtype;
+    uint32_t w1_data_rel;
+    uint32_t w1_scale_rel;
+    uint32_t w2_data_rel;
+    uint32_t w2_scale_rel;
+    uint32_t reserved;
+};
+
+struct OffloadExpertManager {
+    enum Mode { kShortcut = 0, kSplit = 1, kNaive = 2 };
+
+    bool enabled = false;
+    Mode mode = kShortcut;
+    int fd = -1;
+    MexpHeader hdr{};
+    std::vector<MexpEntry> entries; // [num_layers * num_experts]
+
+    uint32_t num_layers = 0;
+    uint32_t num_experts = 0;
+    uint32_t slot_stride = 0;
+    static constexpr uint32_t kMaxPools = 16u;
+    uint32_t num_pools = 1; // Split cache into <= 4-8 GiB MTLBuffers to avoid M5 Metal residency cliffs!
+
+    // Intrusive O(1) Global SLRU per pool (75% protected, 25% probationary)
+    struct SlotMeta {
+        int32_t key = -1;
+        int32_t prev = -1;
+        int32_t next = -1;
+        uint8_t seg = 0;
+        uint64_t pin_gen = 0;
+    };
+    struct DList {
+        int32_t head = -1;
+        int32_t tail = -1;
+        uint32_t count = 0;
+    };
+    struct CachePool {
+        uint32_t backing_slots = 0;
+        uint32_t logical_slots = 0;
+        uint32_t prot_cap = 0;
+        uint32_t prob_cap = 0;
+        id<MTLBuffer> b_cache = nil;
+        uint8_t* cache_cpu = nullptr;
+        size_t mmap_bytes = 0;
+        std::vector<SlotMeta> slots;
+        DList free_list{}, prob_list{}, prot_list{};
+        uint64_t cur_pin_gen = 1;
+        uint32_t stream_cursor = 0;
+    };
+    CachePool pools[kMaxPools];
+    std::vector<int32_t> key_to_slot; // [num_layers * num_experts] -> slot idx within pool (l % num_pools), or -1
+
+    std::vector<id<MTLBuffer>> b_dyn_tables;
+    std::vector<MchkExpertEntry*> dyn_tables_cpu;
+
+    id<MTLSharedEvent> ev_router_done = nil;
+    id<MTLSharedEvent> ev_hits_ready = nil;
+    id<MTLSharedEvent> ev_experts_ready = nil;
+    uint64_t next_event_val = 0; // strictly monotonic across all command buffers!
+    id<MTLBuffer> b_topk_hits = nil;
+    id<MTLBuffer> b_topk_misses = nil;
+    id<MTLBuffer> b_split_ind_w1 = nil; // MTLDispatchThreadgroupsIndirectArguments (12B)
+    id<MTLBuffer> b_split_ind_w2 = nil;
+    uint32_t split_w1_gx = 32;
+    uint32_t split_w2_gx = 24;
+
+    // Persistent F_NOCACHE pread worker pool
+    struct IoTask {
+        uint8_t* dst = nullptr;
+        uint64_t file_off = 0;
+        uint32_t bytes = 0;
+    };
+    std::vector<IoTask> io_tasks;
+    std::atomic<uint64_t> io_epoch{0};
+    std::atomic<uint32_t> io_next{0};
+    std::atomic<uint32_t> io_done{0};
+    std::atomic<bool> io_stop{false};
+    std::vector<std::thread> io_workers;
+
+    OffloadStats stats{};
+
+    ~OffloadExpertManager() { shutdown(); }
+
+    void shutdown() {
+        if (!io_workers.empty()) {
+            io_stop.store(true, std::memory_order_release);
+            io_epoch.fetch_add(1, std::memory_order_release);
+            io_epoch.notify_all();
+            for (auto& t : io_workers) {
+                if (t.joinable()) t.join();
+            }
+            io_workers.clear();
+        }
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        for (uint32_t p = 0; p < kMaxPools; ++p) {
+            pools[p].b_cache = nil;
+            if (pools[p].cache_cpu != nullptr && pools[p].mmap_bytes > 0) {
+                munmap(pools[p].cache_cpu, pools[p].mmap_bytes);
+            }
+            pools[p].cache_cpu = nullptr;
+            pools[p].mmap_bytes = 0;
+        }
+        b_dyn_tables.clear();
+        dyn_tables_cpu.clear();
+        ev_router_done = nil;
+        ev_hits_ready = nil;
+        ev_experts_ready = nil;
+        b_topk_hits = nil;
+        b_topk_misses = nil;
+        b_split_ind_w1 = nil;
+        b_split_ind_w2 = nil;
+        enabled = false;
+    }
+
+    id<MTLBuffer> cache_buffer_for_layer(uint32_t l) const {
+        return pools[l % num_pools].b_cache;
+    }
+
+    static bool pread_exact_fd(int f, void* dst, size_t n, uint64_t off) {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = pread(f, p + got, n - got, (off_t)(off + got));
+            if (r <= 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    }
+
+    static void list_remove(CachePool& P, DList& dl, int32_t s) {
+        SlotMeta& m = P.slots[(size_t)s];
+        if (m.prev >= 0) P.slots[(size_t)m.prev].next = m.next;
+        else dl.head = m.next;
+        if (m.next >= 0) P.slots[(size_t)m.next].prev = m.prev;
+        else dl.tail = m.prev;
+        m.prev = m.next = -1;
+        dl.count--;
+    }
+
+    static void list_push_front(CachePool& P, DList& dl, int32_t s) {
+        SlotMeta& m = P.slots[(size_t)s];
+        m.prev = -1;
+        m.next = dl.head;
+        if (dl.head >= 0) P.slots[(size_t)dl.head].prev = s;
+        else dl.tail = s;
+        dl.head = s;
+        dl.count++;
+    }
+
+    static int32_t pop_unpinned_tail(CachePool& P, DList& dl) {
+        int32_t s = dl.tail;
+        while (s >= 0 && P.slots[(size_t)s].pin_gen == P.cur_pin_gen) {
+            s = P.slots[(size_t)s].prev;
+        }
+        if (s >= 0) list_remove(P, dl, s);
+        return s;
+    }
+
+    void evict_slot_mapping(CachePool& P, int32_t s) {
+        int32_t old_k = P.slots[(size_t)s].key;
+        if (old_k >= 0) {
+            key_to_slot[(size_t)old_k] = -1;
+            P.slots[(size_t)s].key = -1;
+        }
+    }
+
+    int32_t alloc_slot_for_miss(CachePool& P, int32_t key) {
+        int32_t s = -1;
+        if (P.free_list.count > 0) {
+            s = P.free_list.head;
+            list_remove(P, P.free_list, s);
+        } else {
+            if (P.prob_list.count >= P.prob_cap && P.prob_list.count > 0) {
+                s = pop_unpinned_tail(P, P.prob_list);
+            }
+            if (s < 0 && P.prob_list.count > 0) {
+                s = pop_unpinned_tail(P, P.prob_list);
+            }
+            if (s < 0) {
+                s = pop_unpinned_tail(P, P.prot_list);
+            }
+            if (s < 0) {
+                fprintf(stderr, "[offload] FATAL: no unpinned cache slot available (slots=%u)\n",
+                        P.backing_slots);
+                abort();
+            }
+            evict_slot_mapping(P, s);
+        }
+        SlotMeta& m = P.slots[(size_t)s];
+        m.key = key;
+        m.pin_gen = P.cur_pin_gen;
+        if (P.prob_cap > 0) {
+            m.seg = 1;
+            list_push_front(P, P.prob_list, s);
+        } else {
+            m.seg = 2;
+            list_push_front(P, P.prot_list, s);
+        }
+        key_to_slot[(size_t)key] = s;
+        return s;
+    }
+
+    void touch_hit(CachePool& P, int32_t s) {
+        SlotMeta& m = P.slots[(size_t)s];
+        m.pin_gen = P.cur_pin_gen;
+        if (m.seg == 2) {
+            list_remove(P, P.prot_list, s);
+            list_push_front(P, P.prot_list, s);
+        } else if (m.seg == 1) {
+            list_remove(P, P.prob_list, s);
+            if (P.prot_cap > 0) {
+                if (P.prot_list.count >= P.prot_cap) {
+                    int32_t dem = pop_unpinned_tail(P, P.prot_list);
+                    if (dem >= 0) {
+                        P.slots[(size_t)dem].seg = 1;
+                        list_push_front(P, P.prob_list, dem);
+                    }
+                }
+                m.seg = 2;
+                list_push_front(P, P.prot_list, s);
+            } else {
+                list_push_front(P, P.prob_list, s);
+            }
+        }
+    }
+
+    bool init(const EngineConfig& cfg, id<MTLDevice> dev, id<MTLResidencySet> rs,
+              uint32_t max_t, uint32_t moe_k, uint32_t moe_inter, uint32_t moe_latent,
+              std::string* err) {
+        if (cfg.offload_experts_path.empty()) return true;
+        fd = open(cfg.offload_experts_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            if (err) *err = "failed to open offload experts file: " + cfg.offload_experts_path;
+            return false;
+        }
+        if (fcntl(fd, F_NOCACHE, 1) != 0) {
+            if (err) *err = "fcntl(F_NOCACHE) failed on offload experts file";
+            shutdown();
+            return false;
+        }
+        if (!pread_exact_fd(fd, &hdr, sizeof(hdr), 0) ||
+            hdr.magic != MEXP_MAGIC || hdr.version != MEXP_VERSION) {
+            if (err) *err = "invalid .mexp header in " + cfg.offload_experts_path;
+            shutdown();
+            return false;
+        }
+        num_layers = hdr.num_layers;
+        num_experts = hdr.num_experts;
+        slot_stride = hdr.max_slot_bytes;
+        split_w1_gx = ceil_div(moe_inter, 128);
+        split_w2_gx = ceil_div(moe_latent, 32);
+        entries.resize((size_t)num_layers * num_experts);
+        if (!pread_exact_fd(fd, entries.data(), entries.size() * sizeof(MexpEntry), hdr.table_offset)) {
+            if (err) *err = "failed to read .mexp entry table";
+            shutdown();
+            return false;
+        }
+
+        if (cfg.offload_mode == "naive") mode = kNaive;
+        else if (cfg.offload_mode == "split") mode = kSplit;
+        else mode = kShortcut;
+
+        // Split cache into <= 4 GB MTLBuffers (configurable via MACHONK_POOL_MAX_GB)
+        // to stay strictly below Apple M5 Metal's single-MTLBuffer residency cliff!
+        double max_pool_gb = 4.0;
+        if (const char* env_p = getenv("MACHONK_POOL_MAX_GB")) {
+            double v = std::atof(env_p);
+            if (v >= 1.0 && v <= 20.0) max_pool_gb = v;
+        }
+        num_pools = (cfg.offload_cache_gb > max_pool_gb)
+                        ? std::min<uint32_t>(kMaxPools, (uint32_t)std::ceil(cfg.offload_cache_gb / max_pool_gb))
+                        : 1u;
+        uint64_t total_experts = (uint64_t)num_layers * num_experts;
+        uint64_t total_want_slots = 0;
+        if (cfg.offload_cache_gb > 0.0) {
+            total_want_slots = (uint64_t)(cfg.offload_cache_gb * 1e9) / slot_stride;
+            total_want_slots = std::min<uint64_t>(total_experts, std::max<uint64_t>(num_experts * num_pools, total_want_slots));
+        }
+
+        uint64_t total_logical = 0;
+        uint64_t total_cache_bytes = 0;
+        for (uint32_t p = 0; p < num_pools; ++p) {
+            CachePool& P = pools[p];
+            if (cfg.offload_cache_gb <= 0.0) {
+                P.logical_slots = 0;
+                P.backing_slots = std::min<uint32_t>(num_experts, std::max<uint32_t>(64u, (max_t > 8) ? num_experts : 64u));
+            } else {
+                uint32_t per_p = (uint32_t)((total_want_slots + (num_pools - 1 - p)) / num_pools);
+                uint32_t max_safe = (uint32_t)((21ULL * 1024 * 1024 * 1024) / slot_stride);
+                P.logical_slots = std::min(per_p, max_safe);
+                P.backing_slots = std::max(P.logical_slots, num_experts);
+            }
+            uint64_t cbytes = ((uint64_t)P.backing_slots * slot_stride + 16383ULL) & ~16383ULL;
+            if (getenv("MACHONK_OFFLOAD_MMAP") != nullptr) {
+                void* raw = mmap(nullptr, (size_t)cbytes, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (raw == MAP_FAILED) {
+                    if (err) *err = fmt_str("mmap failed for expert cache pool %u (%.2f GB)", p, cbytes / 1e9);
+                    shutdown();
+                    return false;
+                }
+                P.cache_cpu = static_cast<uint8_t*>(raw);
+                P.mmap_bytes = (size_t)cbytes;
+                for (uint64_t off = 0; off < cbytes; off += 16384) P.cache_cpu[off] = 0;
+                P.b_cache = [dev newBufferWithBytesNoCopy:raw
+                                                   length:(NSUInteger)cbytes
+                                                  options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+                                              deallocator:nil];
+            } else {
+                P.b_cache = [dev newBufferWithLength:(NSUInteger)cbytes
+                                             options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
+                if (P.b_cache != nil) {
+                    P.cache_cpu = static_cast<uint8_t*>(P.b_cache.contents);
+                    P.mmap_bytes = 0;
+                }
+            }
+            if (P.b_cache == nil) {
+                if (err) *err = fmt_str("MTLBuffer alloc failed for pool %u (%.2f GB)", p, cbytes / 1e9);
+                shutdown();
+                return false;
+            }
+            [P.b_cache setLabel:[NSString stringWithFormat:@"machonk.expert_cache.%u", p]];
+            if (rs != nil && getenv("MACHONK_FORCE_RESIDENCY_OFFLOAD") != nullptr) {
+                [rs addAllocation:P.b_cache];
+            }
+
+            P.slots.assign(P.backing_slots, SlotMeta{});
+            P.free_list = DList{};
+            P.prob_list = DList{};
+            P.prot_list = DList{};
+            P.prot_cap = (uint32_t)(P.logical_slots * 3 / 4);
+            P.prob_cap = P.logical_slots - P.prot_cap;
+            for (int32_t s = (int32_t)P.backing_slots - 1; s >= 0; --s) {
+                P.slots[(size_t)s].seg = 0;
+                list_push_front(P, P.free_list, s);
+            }
+            total_logical += P.logical_slots;
+            total_cache_bytes += cbytes;
+        }
+        key_to_slot.assign((size_t)num_layers * num_experts, -1);
+
+        b_dyn_tables.resize(num_layers);
+        dyn_tables_cpu.resize(num_layers);
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            id<MTLBuffer> tb = [dev newBufferWithLength:(NSUInteger)num_experts * sizeof(MchkExpertEntry)
+                                                options:MTLResourceStorageModeShared];
+            [tb setLabel:[NSString stringWithFormat:@"machonk.dyn_table.%u", l]];
+            if (rs != nil) [rs addAllocation:tb];
+            std::memset(tb.contents, 0, tb.length);
+            b_dyn_tables[l] = tb;
+            dyn_tables_cpu[l] = static_cast<MchkExpertEntry*>(tb.contents);
+        }
+
+        ev_router_done = [dev newSharedEvent];
+        ev_hits_ready = [dev newSharedEvent];
+        ev_experts_ready = [dev newSharedEvent];
+        b_topk_hits = [dev newBufferWithLength:(NSUInteger)max_t * moe_k * 4 options:MTLResourceStorageModeShared];
+        b_topk_misses = [dev newBufferWithLength:(NSUInteger)max_t * moe_k * 4 options:MTLResourceStorageModeShared];
+        b_split_ind_w1 = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        b_split_ind_w2 = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        if (rs != nil) {
+            [rs addAllocation:b_topk_hits];
+            [rs addAllocation:b_topk_misses];
+            [rs addAllocation:b_split_ind_w1];
+            [rs addAllocation:b_split_ind_w2];
+        }
+
+        int nthreads = std::max(1, std::min(16, cfg.offload_io_threads));
+        io_stop.store(false, std::memory_order_relaxed);
+        io_epoch.store(0, std::memory_order_relaxed);
+        io_workers.reserve((size_t)nthreads);
+        for (int t = 0; t < nthreads; ++t) {
+            io_workers.emplace_back([this]() {
+                uint64_t seen = 0;
+                while (true) {
+                    io_epoch.wait(seen, std::memory_order_acquire);
+                    seen = io_epoch.load(std::memory_order_acquire);
+                    if (io_stop.load(std::memory_order_relaxed)) return;
+                    const uint32_t total = (uint32_t)io_tasks.size();
+                    while (true) {
+                        uint32_t idx = io_next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= total) break;
+                        const IoTask& task = io_tasks[idx];
+                        pread_exact_fd(fd, task.dst, task.bytes, task.file_off);
+                        if (io_done.fetch_add(1, std::memory_order_release) + 1 == total) {
+                            io_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+
+        stats = OffloadStats{};
+        stats.cache_slots = total_logical;
+        stats.cache_bytes = total_cache_bytes;
+        enabled = true;
+        return true;
+    }
+
+    template <typename OnHitsReady = void (*)()>
+    void handle_block(uint32_t moe_layer, uint32_t T, uint32_t moe_k, bool split_pass,
+                      uint64_t sig_val, const int32_t* topk_ids_cpu,
+                      OnHitsReady on_hits_ready = nullptr) {
+        CachePool& P = pools[moe_layer % num_pools];
+        P.cur_pin_gen++;
+        const uint32_t total_refs = T * moe_k;
+        int32_t* hits_out = split_pass ? static_cast<int32_t*>(b_topk_hits.contents) : nullptr;
+        int32_t* misses_out = split_pass ? static_cast<int32_t*>(b_topk_misses.contents) : nullptr;
+
+        uint8_t seen_e[512];
+        std::memset(seen_e, 0, sizeof(seen_e));
+        int32_t uniq_e[512];
+        uint32_t n_uniq = 0;
+        for (uint32_t i = 0; i < total_refs; ++i) {
+            int32_t eid = topk_ids_cpu[i];
+            if (eid >= 0 && eid < (int32_t)num_experts && !seen_e[eid]) {
+                seen_e[eid] = 1;
+                uniq_e[n_uniq++] = eid;
+            }
+        }
+
+        uint8_t is_hit[512];
+        std::memset(is_hit, 0, sizeof(is_hit));
+        io_tasks.clear();
+        struct PendingMiss {
+            int32_t eid;
+            int32_t slot;
+        };
+        PendingMiss misses[512];
+        uint32_t n_miss = 0;
+
+        if (P.logical_slots == 0) {
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                int32_t eid = uniq_e[u];
+                int32_t slot = (int32_t)(P.stream_cursor % P.backing_slots);
+                P.stream_cursor++;
+                misses[n_miss++] = {eid, slot};
+            }
+            stats.total_lookups += n_uniq;
+            stats.cache_misses += n_uniq;
+        } else {
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                int32_t eid = uniq_e[u];
+                int32_t key = (int32_t)(moe_layer * num_experts + (uint32_t)eid);
+                int32_t s = key_to_slot[(size_t)key];
+                if (s >= 0) {
+                    touch_hit(P, s);
+                    is_hit[eid] = 1;
+                    stats.cache_hits++;
+                }
+            }
+            if (split_pass) {
+                for (uint32_t i = 0; i < total_refs; ++i) {
+                    int32_t eid = topk_ids_cpu[i];
+                    if (eid >= 0 && is_hit[eid]) {
+                        hits_out[i] = eid;
+                        misses_out[i] = -2;
+                    } else {
+                        hits_out[i] = -1;
+                        misses_out[i] = eid;
+                    }
+                }
+                if constexpr (std::is_same_v<OnHitsReady, void (*)()>) {
+                    if (on_hits_ready) on_hits_ready();
+                    else ev_hits_ready.signaledValue = sig_val;
+                } else {
+                    on_hits_ready();
+                }
+            }
+            for (uint32_t u = 0; u < n_uniq; ++u) {
+                int32_t eid = uniq_e[u];
+                if (is_hit[eid]) continue;
+                int32_t key = (int32_t)(moe_layer * num_experts + (uint32_t)eid);
+                int32_t s = alloc_slot_for_miss(P, key);
+                misses[n_miss++] = {eid, s};
+                stats.cache_misses++;
+            }
+            stats.total_lookups += n_uniq;
+        }
+
+        if (P.logical_slots == 0 && split_pass) {
+            for (uint32_t i = 0; i < total_refs; ++i) {
+                hits_out[i] = -1;
+                misses_out[i] = topk_ids_cpu[i];
+            }
+            if constexpr (std::is_same_v<OnHitsReady, void (*)()>) {
+                if (on_hits_ready) on_hits_ready();
+                else ev_hits_ready.signaledValue = sig_val;
+            } else {
+                on_hits_ready();
+            }
+        }
+
+        // Write indirect dispatch counts for split mode: 0 threadgroups when n_miss == 0!
+        if (split_pass) {
+            uint32_t* ind1 = static_cast<uint32_t*>(b_split_ind_w1.contents);
+            uint32_t* ind2 = static_cast<uint32_t*>(b_split_ind_w2.contents);
+            if (n_miss == 0) {
+                ind1[0] = ind1[1] = ind1[2] = 0;
+                ind2[0] = ind2[1] = ind2[2] = 0;
+            } else {
+                ind1[0] = split_w1_gx; ind1[1] = T * moe_k; ind1[2] = 1;
+                ind2[0] = split_w2_gx; ind2[1] = T * moe_k; ind2[2] = 1;
+            }
+        }
+
+        if (n_miss > 0) {
+            using namespace std::chrono;
+            auto t0 = steady_clock::now();
+            uint64_t bytes_this_blk = 0;
+            MchkExpertEntry* tbl = dyn_tables_cpu[moe_layer];
+            for (uint32_t i = 0; i < n_miss; ++i) {
+                int32_t eid = misses[i].eid;
+                int32_t slot = misses[i].slot;
+                const MexpEntry& me = entries[(size_t)moe_layer * num_experts + (uint32_t)eid];
+                uint64_t slot_off = (uint64_t)slot * slot_stride;
+                io_tasks.push_back({P.cache_cpu + slot_off, me.file_offset, me.read_bytes});
+                bytes_this_blk += me.read_bytes;
+
+                MchkExpertEntry& de = tbl[(size_t)eid];
+                de.w1_dtype = me.w1_dtype;
+                de.w2_dtype = me.w2_dtype;
+                de.w1_data_offset = slot_off + me.w1_data_rel;
+                de.w1_scale_offset = slot_off + me.w1_scale_rel;
+                de.w2_data_offset = slot_off + me.w2_data_rel;
+                de.w2_scale_offset = slot_off + me.w2_scale_rel;
+            }
+            io_next.store(0, std::memory_order_relaxed);
+            io_done.store(0, std::memory_order_relaxed);
+            io_epoch.fetch_add(1, std::memory_order_release);
+            io_epoch.notify_all();
+            while (true) {
+                uint32_t d = io_done.load(std::memory_order_acquire);
+                if (d >= n_miss) break;
+                io_done.wait(d, std::memory_order_acquire);
+            }
+            double io_ms = duration<double, std::milli>(steady_clock::now() - t0).count();
+            stats.ssd_bytes_read += bytes_this_blk;
+            stats.io_ms_total += io_ms;
+        }
+        ev_experts_ready.signaledValue = sig_val;
+    }
+};
 
 } // namespace
 
@@ -372,6 +954,11 @@ struct Engine::Impl {
     id<MTLBuffer> b_verify_top1 = nil;
     id<MTLBuffer> b_pending_mtp_hidden = nil;
     id<MTLBuffer> b_mtp_fill_id = nil;
+    id<MTLBuffer> b_route_trace = nil;
+    FILE* route_trace_fp = nullptr;
+    uint32_t route_trace_layers = 0;
+    OffloadExpertManager offload;
+    uint32_t mtp_moe_layer_idx = 28;
 
     int seq_len = 0;
     int mtp_seq_len = 0;
@@ -487,6 +1074,18 @@ struct Engine::Impl {
             }
             return blit;
         }
+        struct OffloadStep {
+            uint32_t moe_layer = 0;
+            uint32_t T = 0;
+            uint64_t signal_val = 0;
+            bool split_pass = false;
+            id<MTLCommandBuffer> hits_cb = nil; // split mode: committed once hits table ready
+            id<MTLCommandBuffer> next_cb = nil; // committed once all misses pread into cache
+        };
+        std::vector<id<MTLCommandBuffer>> cbs;
+        std::vector<OffloadStep> offload_steps;
+        uint64_t next_offload_sig = 0;
+
         void end() {
             if (enc_open) {
                 [enc endEncoding];
@@ -504,11 +1103,79 @@ struct Engine::Impl {
     Ctx make_ctx() {
         Ctx c;
         c.cb = [queue commandBuffer];
+        c.cbs.push_back(c.cb);
         return c;
+    }
+
+    id<MTLCommandBuffer> split_ctx_cb(Ctx& c) {
+        c.end();
+        id<MTLCommandBuffer> nxt = [queue commandBuffer];
+        c.cb = nxt;
+        c.cbs.push_back(nxt);
+        return nxt;
     }
 
     bool finish_ctx(Ctx& c, std::string* err) {
         c.end();
+        if (!c.offload_steps.empty() && offload.enabled) {
+            id<MTLCommandBuffer> first_cb = c.cbs.front();
+            [first_cb commit];
+            const int32_t* topk_cpu = static_cast<const int32_t*>(b_topk_ids.contents);
+            static bool trace_blk = (getenv("MACHONK_TRACE") != nullptr);
+            for (const auto& st : c.offload_steps) {
+                double tw0 = 0, tw1 = 0, tw2 = 0;
+                if (trace_blk) {
+                    using namespace std::chrono;
+                    tw0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+                }
+                uint32_t spins = 0;
+                while (offload.ev_router_done.signaledValue < st.signal_val) {
+                    if (first_cb.status == MTLCommandBufferStatusError) break;
+                    if (++spins < 16384u) {
+#if defined(__aarch64__)
+                        asm volatile("yield" ::: "memory");
+#endif
+                    } else {
+                        std::this_thread::yield();
+                    }
+                }
+                if (first_cb.status == MTLCommandBufferStatusError) break;
+                if (trace_blk) {
+                    using namespace std::chrono;
+                    tw1 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+                }
+                if (st.hits_cb != nil) {
+                    offload.handle_block(st.moe_layer, st.T, moe_K, true, st.signal_val, topk_cpu,
+                                         [&]() { [st.hits_cb commit]; });
+                } else {
+                    offload.handle_block(st.moe_layer, st.T, moe_K, false, st.signal_val, topk_cpu);
+                }
+                if (st.next_cb != nil) {
+                    [st.next_cb commit];
+                }
+                if (trace_blk) {
+                    using namespace std::chrono;
+                    tw2 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+                    if ((tw1 - tw0) > 10.0 || (tw2 - tw1) > 10.0) {
+                        fprintf(stderr, "  [stutter] L=%u T=%u wait_gpu=%.1fms io=%.1fms\n",
+                                st.moe_layer, st.T, tw1 - tw0, tw2 - tw1);
+                    }
+                }
+            }
+            id<MTLCommandBuffer> last_cb = c.cbs.back();
+            [last_cb waitUntilCompleted];
+            for (id<MTLCommandBuffer> cb : c.cbs) {
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    NSError* e = cb.error;
+                    if (err) {
+                        *err = fmt_str("Metal command buffer failed (status=%ld): %s", (long)cb.status,
+                                       e ? [[e localizedDescription] UTF8String] : "unknown");
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
         id<MTLCommandBuffer> cb = c.cb;
         [cb commit];
         [cb waitUntilCompleted];
@@ -1375,15 +2042,9 @@ struct Engine::Impl {
     // -----------------------------------------------------------------------
     // MoE
     // -----------------------------------------------------------------------
-    void enc_moe(Ctx& ctx, const MoeWeights& mw, uint32_t T, id<MTLBuffer> x_ffn,
-                 id<MTLBuffer> x_shortcut) {
-        WRef sw1 = make_wref(mw.shared_w1);
-        enc_linear(ctx, x_ffn, 0, T, D, sw1, b_shared_inter, 0, false);
-        enc_clamped(ctx, (uint64_t)T * moe_inter, b_shared_inter, 0, b_shared_inter, 0,
-                    mc.relu2_clamp_scale);
-        WRef sw2 = make_wref(mw.shared_w2);
-        enc_linear(ctx, b_shared_inter, 0, T, moe_inter, sw2, b_shared_out, 0, false);
-
+    uint64_t enc_moe_router_signal(Ctx& ctx, const MoeWeights& mw, uint32_t T,
+                                   id<MTLBuffer> x_shortcut, uint32_t moe_layer_idx,
+                                   bool split_pass) {
         WRef gate = make_wref(mw.gate);
         enc_linear(ctx, x_shortcut, 0, T, D, gate, b_router_logits, 0, true);
         {
@@ -1401,6 +2062,51 @@ struct Engine::Impl {
             bind(e, b_topk_weights, 0, 4);
             dispatch(e, T, 1, 1, 256);
         }
+        ctx.end();
+        uint64_t sig = ++offload.next_event_val;
+        [ctx.cb encodeSignalEvent:offload.ev_router_done value:sig];
+        ctx.offload_steps.push_back({moe_layer_idx, T, sig, split_pass});
+        return sig;
+    }
+
+    void enc_moe(Ctx& ctx, const MoeWeights& mw, uint32_t T, id<MTLBuffer> x_ffn,
+                 id<MTLBuffer> x_shortcut, int moe_layer_idx = -1, uint64_t pre_sig = 0,
+                 bool split_pass = false) {
+        const bool use_offload = offload.enabled && moe_layer_idx >= 0 &&
+                                 moe_layer_idx < (int)offload.num_layers;
+        uint64_t sig = pre_sig;
+
+        // In naive offload mode, router runs AFTER mixer (right here before shared expert!)
+        if (use_offload && sig == 0) {
+            sig = enc_moe_router_signal(ctx, mw, T, x_shortcut, (uint32_t)moe_layer_idx, split_pass);
+        }
+
+        WRef sw1 = make_wref(mw.shared_w1);
+        enc_linear(ctx, x_ffn, 0, T, D, sw1, b_shared_inter, 0, false);
+        enc_clamped(ctx, (uint64_t)T * moe_inter, b_shared_inter, 0, b_shared_inter, 0,
+                    mc.relu2_clamp_scale);
+        WRef sw2 = make_wref(mw.shared_w2);
+        enc_linear(ctx, b_shared_inter, 0, T, moe_inter, sw2, b_shared_out, 0, false);
+
+        if (!use_offload) {
+            WRef gate = make_wref(mw.gate);
+            enc_linear(ctx, x_shortcut, 0, T, D, gate, b_router_logits, 0, true);
+            {
+                set_pipe(ctx, "moe_router_topk");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                MoeRouterParams p{};
+                p.T = T;
+                p.num_experts = moe_E;
+                p.top_k = moe_K;
+                p.routed_scale = mc.moe_routed_scale;
+                set_params(e, p);
+                bind(e, b_router_logits, 0, 1);
+                bind_desc(e, mw.biases, 2);
+                bind(e, b_topk_ids, 0, 3);
+                bind(e, b_topk_weights, 0, 4);
+                dispatch(e, T, 1, 1, 256);
+            }
+        }
         WRef down = make_wref(mw.down);
         enc_linear(ctx, x_shortcut, 0, T, D, down, b_latent, 0, false);
 
@@ -1410,93 +2116,88 @@ struct Engine::Impl {
         ep.inter_dim = moe_inter;
         ep.top_k = moe_K;
         ep.clamp_scale = mc.relu2_clamp_scale;
-        ep.w1_lut_scale = mw.w1_blob->lut_scale;
-        ep.w2_lut_scale = mw.w2_blob->lut_scale;
-        ep.pad0 = mw.w1_blob->flags;
-        std::memcpy(ep.w1_lut, mw.w1_blob->lut, 8);
-        std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
-        id<MTLBuffer> tbuf = model->slab_buffer(mw.table->slab_id);
-        NSUInteger toff = (NSUInteger)mw.table->data_offset;
-        if (T == 1) {
+        id<MTLBuffer> tbuf = nil;
+        NSUInteger toff = 0;
+        id<MTLBuffer> w1_buf = nil;
+        id<MTLBuffer> w2_buf = nil;
+        uint32_t w2_flags = 0;
+        if (use_offload) {
+            uint32_t li = (uint32_t)moe_layer_idx;
+            ep.w1_lut_scale = offload.hdr.w1_lut_scale[li];
+            ep.w2_lut_scale = offload.hdr.w2_lut_scale[li];
+            ep.pad0 = offload.hdr.w1_flags[li];
+            w2_flags = offload.hdr.w2_flags[li];
+            std::memcpy(ep.w1_lut, offload.hdr.w1_lut[li], 8);
+            std::memcpy(ep.w2_lut, offload.hdr.w2_lut[li], 8);
+            tbuf = offload.b_dyn_tables[li];
+            toff = 0;
+            w1_buf = offload.cache_buffer_for_layer(li);
+            w2_buf = offload.cache_buffer_for_layer(li);
+        } else {
+            ep.w1_lut_scale = mw.w1_blob->lut_scale;
+            ep.w2_lut_scale = mw.w2_blob->lut_scale;
+            ep.pad0 = mw.w1_blob->flags;
+            w2_flags = mw.w2_blob->flags;
+            std::memcpy(ep.w1_lut, mw.w1_blob->lut, 8);
+            std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
+            tbuf = model->slab_buffer(mw.table->slab_id);
+            toff = (NSUInteger)mw.table->data_offset;
+            w1_buf = model->slab_buffer(mw.w1_blob->slab_id);
+            w2_buf = model->slab_buffer(mw.w2_blob->slab_id);
+        }
+
+        if (use_offload && T == 1 && split_pass) {
+            // Hit-First Split Execution via pre-encoded chained CBs (ZERO encodeWaitForEvent!)
+            MoeExpertParams ep2 = ep;
+            ep2.pad0 = w2_flags;
+
+            ctx.offload_steps.back().hits_cb = split_ctx_cb(ctx);
             {
                 set_pipe(ctx, "moe_experts_w1_act");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
                 set_params(e, ep);
                 bind(e, b_latent, 0, 1);
-                bind(e, b_topk_ids, 0, 2);
+                bind(e, offload.b_topk_hits, 0, 2);
                 bind(e, tbuf, toff, 3);
-                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
+                bind(e, w1_buf, 0, 4);
                 bind(e, b_expert_inter, 0, 5);
                 dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
-            }
-            {
-                MoeExpertParams ep2 = ep;
-                ep2.pad0 = mw.w2_blob->flags;
-                set_pipe(ctx, "moe_experts_w2_slot");
-                id<MTLComputeCommandEncoder> e = ctx.compute();
-                set_params(e, ep2);
-                bind(e, b_expert_inter, 0, 1);
-                bind(e, b_topk_ids, 0, 2);
-                bind(e, b_topk_weights, 0, 3);
-                bind(e, tbuf, toff, 4);
-                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
-                bind(e, b_expert_slot_out, 0, 6);
-                dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
 
-                set_pipe(ctx, "moe_experts_w2_sum");
+                set_pipe(ctx, "moe_experts_w2_slot");
                 e = ctx.compute();
                 set_params(e, ep2);
-                bind(e, b_expert_slot_out, 0, 1);
-                bind(e, b_routed_latent, 0, 2);
-                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                bind(e, b_expert_inter, 0, 1);
+                bind(e, offload.b_topk_hits, 0, 2);
+                bind(e, b_topk_weights, 0, 3);
+                bind(e, tbuf, toff, 4);
+                bind(e, w2_buf, 0, 5);
+                bind(e, b_expert_slot_out, 0, 6);
+                dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
             }
-        } else {
-            // Token-grouped MoE with compact work-tile indirect dispatch:
-            //   T <= 8: pure SIMT over ONLY active experts
-            //   T > 8:  pure double-buffered NAX 32x128x32 INT8xINT8
+            ctx.offload_steps.back().next_cb = split_ctx_cb(ctx);
             {
-                set_pipe(ctx, "moe_group_sort");
-                id<MTLComputeCommandEncoder> e = ctx.compute();
-                MoeExpertParams sp = ep;
-                sp.pad0 = moe_E;
-                set_params(e, sp);
-                bind(e, b_topk_ids, 0, 1);
-                bind(e, b_topk_weights, 0, 2);
-                bind(e, b_moe_tiles, 0, 3);
-                bind(e, b_moe_sorted_tok, 0, 4);
-                bind(e, b_moe_sorted_slot, 0, 5);
-                bind(e, b_moe_sorted_wt, 0, 6);
-                bind(e, b_moe_indirect_w1, 0, 7);
-                bind(e, b_moe_indirect_w2, 0, 8);
-                dispatch(e, 1, 1, 1, 256);
-            }
-            if (T <= 8) {
-                set_pipe(ctx, "moe_grouped_w1_simt");
+                set_pipe(ctx, "moe_experts_w1_act");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
                 set_params(e, ep);
                 bind(e, b_latent, 0, 1);
-                bind(e, b_moe_tiles, 0, 2);
-                bind(e, b_moe_sorted_tok, 0, 3);
-                bind(e, tbuf, toff, 4);
-                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 5);
-                bind(e, b_expert_inter, 0, 6);
-                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                bind(e, offload.b_topk_misses, 0, 2);
+                bind(e, tbuf, toff, 3);
+                bind(e, w1_buf, 0, 4);
+                bind(e, b_expert_inter, 0, 5);
+                [e dispatchThreadgroupsWithIndirectBuffer:offload.b_split_ind_w1
                                      indirectBufferOffset:0
                                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                MoeExpertParams ep2 = ep;
-                ep2.pad0 = mw.w2_blob->flags;
-                set_pipe(ctx, "moe_grouped_w2_simt");
+                set_pipe(ctx, "moe_experts_w2_slot");
                 e = ctx.compute();
                 set_params(e, ep2);
                 bind(e, b_expert_inter, 0, 1);
-                bind(e, b_moe_tiles, 0, 2);
-                bind(e, b_moe_sorted_slot, 0, 3);
-                bind(e, b_moe_sorted_wt, 0, 4);
-                bind(e, tbuf, toff, 5);
-                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 6);
-                bind(e, b_expert_slot_out, 0, 7);
-                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                bind(e, offload.b_topk_misses, 0, 2);
+                bind(e, b_topk_weights, 0, 3);
+                bind(e, tbuf, toff, 4);
+                bind(e, w2_buf, 0, 5);
+                bind(e, b_expert_slot_out, 0, 6);
+                [e dispatchThreadgroupsWithIndirectBuffer:offload.b_split_ind_w2
                                      indirectBufferOffset:0
                                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -1506,56 +2207,158 @@ struct Engine::Impl {
                 bind(e, b_expert_slot_out, 0, 1);
                 bind(e, b_routed_latent, 0, 2);
                 dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+            }
+        } else {
+            if (use_offload) {
+                static bool single_cb = (getenv("MACHONK_OFFLOAD_SINGLE_CB") != nullptr);
+                if (single_cb) {
+                    ctx.end();
+                    [ctx.cb encodeWaitForEvent:offload.ev_experts_ready value:sig];
+                } else {
+                    // Pre-encoded chained CB (ZERO encodeWaitForEvent -> eliminates Apple AGX 37-75ms wait stalls!)
+                    ctx.offload_steps.back().next_cb = split_ctx_cb(ctx);
+                }
+            }
+            if (T == 1) {
+                {
+                    set_pipe(ctx, "moe_experts_w1_act");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ep);
+                    bind(e, b_latent, 0, 1);
+                    bind(e, b_topk_ids, 0, 2);
+                    bind(e, tbuf, toff, 3);
+                    bind(e, w1_buf, 0, 4);
+                    bind(e, b_expert_inter, 0, 5);
+                    dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
+                }
+                {
+                    MoeExpertParams ep2 = ep;
+                    ep2.pad0 = w2_flags;
+                    set_pipe(ctx, "moe_experts_w2_slot");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_inter, 0, 1);
+                    bind(e, b_topk_ids, 0, 2);
+                    bind(e, b_topk_weights, 0, 3);
+                    bind(e, tbuf, toff, 4);
+                    bind(e, w2_buf, 0, 5);
+                    bind(e, b_expert_slot_out, 0, 6);
+                    dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
+
+                    set_pipe(ctx, "moe_experts_w2_sum");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_slot_out, 0, 1);
+                    bind(e, b_routed_latent, 0, 2);
+                    dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                }
             } else {
-                set_pipe(ctx, "quantize_act_int8_blk32_f32");
-                id<MTLComputeCommandEncoder> e = ctx.compute();
-                GemmParams qp{};
-                qp.M = T;
-                qp.K = moe_latent;
-                set_params(e, qp);
-                bind(e, b_latent, 0, 1);
-                bind(e, b_lin_act_i8, 0, 2);
-                bind(e, b_lin_act_sc, 0, 3);
-                dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
+                // Token-grouped MoE with compact work-tile indirect dispatch:
+                //   T <= 8: pure SIMT over ONLY active experts
+                //   T > 8:  pure double-buffered NAX 32x128x32 INT8xINT8
+                {
+                    set_pipe(ctx, "moe_group_sort");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    MoeExpertParams sp = ep;
+                    sp.pad0 = moe_E;
+                    set_params(e, sp);
+                    bind(e, b_topk_ids, 0, 1);
+                    bind(e, b_topk_weights, 0, 2);
+                    bind(e, b_moe_tiles, 0, 3);
+                    bind(e, b_moe_sorted_tok, 0, 4);
+                    bind(e, b_moe_sorted_slot, 0, 5);
+                    bind(e, b_moe_sorted_wt, 0, 6);
+                    bind(e, b_moe_indirect_w1, 0, 7);
+                    bind(e, b_moe_indirect_w2, 0, 8);
+                    dispatch(e, 1, 1, 1, 256);
+                }
+                if (T <= 8) {
+                    set_pipe(ctx, "moe_grouped_w1_simt");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ep);
+                    bind(e, b_latent, 0, 1);
+                    bind(e, b_moe_tiles, 0, 2);
+                    bind(e, b_moe_sorted_tok, 0, 3);
+                    bind(e, tbuf, toff, 4);
+                    bind(e, w1_buf, 0, 5);
+                    bind(e, b_expert_inter, 0, 6);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                set_pipe(ctx, "moe_grouped_w1_act_nax");
-                e = ctx.compute();
-                set_params(e, ep);
-                bind(e, b_lin_act_i8, 0, 1);
-                bind(e, b_lin_act_sc, 0, 2);
-                bind(e, b_moe_tiles, 0, 3);
-                bind(e, b_moe_sorted_tok, 0, 4);
-                bind(e, tbuf, toff, 5);
-                bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 6);
-                bind(e, b_moe_act_i8, 0, 7);
-                bind(e, b_moe_act_sc, 0, 8);
-                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
-                                     indirectBufferOffset:0
-                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    MoeExpertParams ep2 = ep;
+                    ep2.pad0 = w2_flags;
+                    set_pipe(ctx, "moe_grouped_w2_simt");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_inter, 0, 1);
+                    bind(e, b_moe_tiles, 0, 2);
+                    bind(e, b_moe_sorted_slot, 0, 3);
+                    bind(e, b_moe_sorted_wt, 0, 4);
+                    bind(e, tbuf, toff, 5);
+                    bind(e, w2_buf, 0, 6);
+                    bind(e, b_expert_slot_out, 0, 7);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                MoeExpertParams ep2 = ep;
-                ep2.pad0 = mw.w2_blob->flags;
-                set_pipe(ctx, "moe_grouped_w2_nax");
-                e = ctx.compute();
-                set_params(e, ep2);
-                bind(e, b_moe_act_i8, 0, 1);
-                bind(e, b_moe_act_sc, 0, 2);
-                bind(e, b_moe_tiles, 0, 3);
-                bind(e, b_moe_sorted_slot, 0, 4);
-                bind(e, b_moe_sorted_wt, 0, 5);
-                bind(e, tbuf, toff, 6);
-                bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 7);
-                bind(e, b_expert_slot_out, 0, 8);
-                [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
-                                     indirectBufferOffset:0
-                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    set_pipe(ctx, "moe_experts_w2_sum");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_slot_out, 0, 1);
+                    bind(e, b_routed_latent, 0, 2);
+                    dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                } else {
+                    set_pipe(ctx, "quantize_act_int8_blk32_f32");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    GemmParams qp{};
+                    qp.M = T;
+                    qp.K = moe_latent;
+                    set_params(e, qp);
+                    bind(e, b_latent, 0, 1);
+                    bind(e, b_lin_act_i8, 0, 2);
+                    bind(e, b_lin_act_sc, 0, 3);
+                    dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
 
-                set_pipe(ctx, "moe_experts_w2_sum");
-                e = ctx.compute();
-                set_params(e, ep2);
-                bind(e, b_expert_slot_out, 0, 1);
-                bind(e, b_routed_latent, 0, 2);
-                dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                    set_pipe(ctx, "moe_grouped_w1_act_nax");
+                    e = ctx.compute();
+                    set_params(e, ep);
+                    bind(e, b_lin_act_i8, 0, 1);
+                    bind(e, b_lin_act_sc, 0, 2);
+                    bind(e, b_moe_tiles, 0, 3);
+                    bind(e, b_moe_sorted_tok, 0, 4);
+                    bind(e, tbuf, toff, 5);
+                    bind(e, w1_buf, 0, 6);
+                    bind(e, b_moe_act_i8, 0, 7);
+                    bind(e, b_moe_act_sc, 0, 8);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    MoeExpertParams ep2 = ep;
+                    ep2.pad0 = w2_flags;
+                    set_pipe(ctx, "moe_grouped_w2_nax");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_moe_act_i8, 0, 1);
+                    bind(e, b_moe_act_sc, 0, 2);
+                    bind(e, b_moe_tiles, 0, 3);
+                    bind(e, b_moe_sorted_slot, 0, 4);
+                    bind(e, b_moe_sorted_wt, 0, 5);
+                    bind(e, tbuf, toff, 6);
+                    bind(e, w2_buf, 0, 7);
+                    bind(e, b_expert_slot_out, 0, 8);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    set_pipe(ctx, "moe_experts_w2_sum");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_slot_out, 0, 1);
+                    bind(e, b_routed_latent, 0, 2);
+                    dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                }
             }
         }
         enc_rms_f16(ctx, T, moe_latent, mc.norm_eps, b_routed_latent, 0, mw.expert_norm,
@@ -1586,11 +2389,24 @@ struct Engine::Impl {
                           b0.shortcut_norm, b_x_shortcut, 0, false, is_moe0);
         }
 
+        int moe_idx = 0;
         for (int b = 0; b < NB; b++) {
             const BlockWeights& bw = blocks[b];
             const bool has_next = (b + 1 < NB);
             const BlockWeights* nbw = has_next ? &blocks[b + 1] : nullptr;
             const bool next_is_moe = has_next && (nbw->ffn_type == MCHK_FFN_MOE);
+
+            // SHORTCUT MoE ASYNC SSD PREFETCH:
+            // Because x_shortcut is ready BEFORE the mixer, run router + signal CPU
+            // I/O thread BEFORE enc_gdp / enc_dsa so SSD fetches overlap with Mixer + Shared!
+            uint64_t pre_moe_sig = 0;
+            bool pre_split = false;
+            if (bw.ffn_type == MCHK_FFN_MOE && offload.enabled &&
+                offload.mode != OffloadExpertManager::kNaive) {
+                pre_split = (offload.mode == OffloadExpertManager::kSplit && T == 1);
+                pre_moe_sig = enc_moe_router_signal(ctx, bw.moe, T, b_x_shortcut,
+                                                    (uint32_t)moe_idx, pre_split);
+            }
 
             if (bw.mixer_type == MCHK_MIXER_GDP) {
                 int gi = block_to_gdp[b];
@@ -1633,7 +2449,12 @@ struct Engine::Impl {
                     upd1 = b_ffn_out;
                     upd2 = b_zero;
                 } else {
-                    enc_moe(ctx, bw.moe, T, b_x_ffn, b_x_shortcut);
+                    enc_moe(ctx, bw.moe, T, b_x_ffn, b_x_shortcut, moe_idx, pre_moe_sig, pre_split);
+                    if (route_trace_fp && T == 1 && moe_idx < (int)route_trace_layers) {
+                        blit_copy(ctx, b_topk_ids, 0, b_route_trace,
+                                  (NSUInteger)moe_idx * moe_K * 4, (NSUInteger)moe_K * 4);
+                    }
+                    moe_idx++;
                     upd1 = b_shared_out;
                     upd2 = b_routed_out;
                 }
@@ -1716,10 +2537,17 @@ struct Engine::Impl {
                       NSUInteger prev_off_elems, id<MTLBuffer> out_x, NSUInteger out_x_off_elems,
                       id<MTLBuffer> logits_or_nil, uint32_t lm_vocab = 0) {
         enc_mtp_build_concat(ctx, T, ids, ids_off_elems, prev_hidden, prev_off_elems);
+        uint64_t pre_sig = 0;
+        bool pre_split = false;
+        if (offload.enabled && offload.mode != OffloadExpertManager::kNaive &&
+            mtp_moe_layer_idx < offload.num_layers) {
+            pre_split = (offload.mode == OffloadExpertManager::kSplit && T == 1);
+            pre_sig = enc_moe_router_signal(ctx, mtp.moe, T, b_x_shortcut, mtp_moe_layer_idx, pre_split);
+        }
         enc_dsa(ctx, mtp_dsa_index, T, q_start, b_x_ffn, b_mixer_out);
         enc_add(ctx, (uint64_t)T * D, b_x_mixer, 0, b_mixer_out, 0, b_embed, 0);
         enc_rms_f16(ctx, T, D, mc.norm_eps, b_embed, 0, mtp.ffn_norm, b_x_ffn, 0, 0);
-        enc_moe(ctx, mtp.moe, T, b_x_ffn, b_x_shortcut);
+        enc_moe(ctx, mtp.moe, T, b_x_ffn, b_x_shortcut, (int)mtp_moe_layer_idx, pre_sig, pre_split);
         enc_add(ctx, (uint64_t)T * D, b_shared_out, 0, b_routed_out, 0, b_ffn_out, 0);
         enc_add(ctx, (uint64_t)T * D, b_embed, 0, b_ffn_out, 0, b_x_mixer, 0);
         enc_rms_f16(ctx, T, D, mc.norm_eps, b_x_mixer, 0, mtp.norm, out_x, out_x_off_elems, 0);
@@ -1835,8 +2663,8 @@ struct Engine::Impl {
         moe_inter = mc.moe_expert_hidden_dim;
         moe_latent = mc.moe_expert_latent_dim;
 
-        // Metal setup
-        queue = [device newCommandQueue];
+        // Metal setup (128 CB slots for chained offload CBs with MTP/split)
+        queue = [device newCommandQueueWithMaxCommandBufferCount:128];
         if (queue == nil) {
             if (err) *err = "failed to create MTLCommandQueue";
             return false;
@@ -1986,6 +2814,16 @@ struct Engine::Impl {
         alloc(b_verify_top1, "verify_top1", (size_t)MVR * 4);
         alloc(b_pending_mtp_hidden, "pending_mtp_hidden", (size_t)D * half);
         alloc(b_mtp_fill_id, "mtp_fill_id", 16);
+        route_trace_layers = 0;
+        for (auto& bw : blocks) {
+            if (bw.ffn_type == MCHK_FFN_MOE) route_trace_layers++;
+        }
+        mtp_moe_layer_idx = route_trace_layers;
+        if (!offload.init(cfg, device, residency, C, moe_K, moe_inter, moe_latent, err)) return false;
+        if (const char* rt = getenv("MACHONK_DUMP_ROUTES"); rt && *rt && route_trace_layers > 0) {
+            route_trace_fp = std::fopen(rt, "ab");
+            alloc(b_route_trace, "route_trace", (size_t)route_trace_layers * moe_K * 4);
+        }
         draft_vocab_limit = std::min<uint32_t>(V, 32768u);
         if (const char* dv = getenv("MACHONK_DRAFT_VOCAB")) {
             uint32_t parsed = (uint32_t)std::strtoul(dv, nullptr, 10);
@@ -2053,11 +2891,16 @@ struct Engine::Impl {
             dsa_states.push_back(ds);
         }
 
-        if (residency != nil) {
+        // Avoid Apple M5 Metal's ~36ms/CB MTLResidencySet revalidation cliff when
+        // combining large writable expert cache pools + 1M KV with multi-CB offload.
+        bool attach_residency = (residency != nil) &&
+                                (!offload.enabled || getenv("MACHONK_FORCE_RESIDENCY_OFFLOAD") != nullptr) &&
+                                (getenv("MACHONK_NO_RESIDENCY_ALL") == nullptr);
+        if (attach_residency) {
             [residency commit];
             [residency requestResidency];
+            [queue addResidencySet:residency];
         }
-        [queue addResidencySet:residency];
 
         seq_len = 0;
         mtp_seq_len = 0;
@@ -2220,7 +3063,7 @@ struct Engine::Impl {
             if (trace) {
                 using namespace std::chrono;
                 double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
-                double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+                double gpu = (ctx.cbs.back().GPUEndTime - ctx.cbs.front().GPUStartTime) * 1e3;
                 fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
                         seq_len, wall, gpu, wall - gpu);
             }
@@ -2266,6 +3109,10 @@ struct Engine::Impl {
             t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
         }
         if (!finish_ctx(ctx, err)) return false;
+        if (route_trace_fp && b_route_trace != nil) {
+            std::fwrite(b_route_trace.contents, 4, (size_t)route_trace_layers * moe_K, route_trace_fp);
+            std::fflush(route_trace_fp);
+        }
         if (trace) {
             using namespace std::chrono;
             double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
@@ -2354,7 +3201,7 @@ struct Engine::Impl {
             if (trace) {
                 using namespace std::chrono;
                 double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
-                double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+                double gpu = (ctx.cbs.back().GPUEndTime - ctx.cbs.front().GPUStartTime) * 1e3;
                 fprintf(stderr, "[trace-mtp] seq=%d K=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
                         old_seq, K, wall, gpu, wall - gpu);
             }
@@ -3446,6 +4293,20 @@ uint64_t Engine::kv_cache_bytes() const {
 
 uint64_t Engine::state_bytes() const {
     return impl_ ? impl_->state_bytes : 0;
+}
+
+OffloadStats Engine::offload_stats() const {
+    return impl_ ? impl_->offload.stats : OffloadStats{};
+}
+
+void Engine::reset_offload_stats() {
+    if (impl_) {
+        uint64_t cs = impl_->offload.stats.cache_slots;
+        uint64_t cb = impl_->offload.stats.cache_bytes;
+        impl_->offload.stats = OffloadStats{};
+        impl_->offload.stats.cache_slots = cs;
+        impl_->offload.stats.cache_bytes = cb;
+    }
 }
 
 } // namespace machonk

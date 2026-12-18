@@ -241,6 +241,128 @@ bool MchkModel::load(const std::string& path, id<MTLDevice> device,
     for (auto& s : slabs_) mapped_bytes_ += s.byte_size;
     return true;
 }
+
+static bool pread_exact(int fd, void* dst, size_t n, uint64_t off) {
+    uint8_t* p = static_cast<uint8_t*>(dst);
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static bool is_routed_expert_blob(const char* name) {
+    return std::strstr(name, ".experts_w1_blob") != nullptr ||
+           std::strstr(name, ".experts_w2_blob") != nullptr;
+}
+
+static inline uint64_t align128(uint64_t v) { return (v + 127ULL) & ~127ULL; }
+
+bool MchkModel::load_dense_only(const std::string& path, id<MTLDevice> device,
+                                id<MTLResidencySet> residency_set, std::string* err) {
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        unload();
+        return false;
+    };
+    if (device == nil) return fail("MchkModel::load_dense_only: nil MTLDevice");
+    unload();
+    path_ = path;
+
+    fd_ = open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) return fail("cannot open model file: " + path);
+    fcntl(fd_, F_NOCACHE, 1); // Do NOT pollute UBC when reading dense weights!
+
+    struct stat st{};
+    if (fstat(fd_, &st) != 0) return fail("fstat failed for " + path);
+    const uint64_t file_size = (uint64_t)st.st_size;
+    if (file_size < sizeof(MchkFileHeader)) return fail("model file smaller than MchkFileHeader");
+
+    if (!pread_exact(fd_, &header_, sizeof(MchkFileHeader), 0))
+        return fail("failed to read MchkFileHeader");
+    if (header_.magic != MCHK_MAGIC || header_.version != MCHK_VERSION)
+        return fail("invalid .mchk magic or version");
+
+    std::vector<MchkTensorDesc> raw_descs(header_.num_tensors);
+    if (!pread_exact(fd_, raw_descs.data(),
+                     (size_t)header_.num_tensors * sizeof(MchkTensorDesc),
+                     header_.tensor_table_offset)) {
+        return fail("failed to read tensor table");
+    }
+
+    // Compute total dense byte size (skipping routed expert blobs!)
+    uint64_t dense_total = 0;
+    for (const auto& d : raw_descs) {
+        if (is_routed_expert_blob(d.name)) continue;
+        dense_total = align128(dense_total) + align128(d.data_bytes);
+        if (d.scale_bytes > 0) dense_total = align128(dense_total) + align128(d.scale_bytes);
+    }
+    dense_total = ((dense_total + MCHK_PAGE_ALIGN - 1) / MCHK_PAGE_ALIGN) * MCHK_PAGE_ALIGN;
+
+    id<MTLBuffer> dense_buf = [device newBufferWithLength:(NSUInteger)dense_total
+                                                  options:MTLResourceStorageModeShared];
+    if (dense_buf == nil) {
+        return fail(fmt("failed to allocate dense buffer (%llu bytes)",
+                        (unsigned long long)dense_total));
+    }
+    [dense_buf setLabel:@"mchk.dense_slab"];
+    if (residency_set != nil) [residency_set addAllocation:dense_buf];
+
+    uint8_t* dst_base = static_cast<uint8_t*>(dense_buf.contents);
+    uint64_t cursor = 0;
+
+    tensor_order_.reserve(header_.num_tensors);
+    tensors_.reserve(header_.num_tensors * 2);
+
+    for (auto d : raw_descs) {
+        size_t name_len = strnlen(d.name, MCHK_NAME_LEN);
+        if (is_routed_expert_blob(d.name)) {
+            // Keep descriptor metadata (lut, lut_scale, flags, shape) with slab_id = 0, offsets = 0.
+            d.slab_id = 0;
+            d.data_offset = 0;
+            d.scale_offset = 0;
+            tensors_.emplace(std::string(d.name, name_len), d);
+            tensor_order_.push_back(d);
+            continue;
+        }
+        const uint64_t src_slab_off = header_.slabs[d.slab_id].file_offset;
+        uint64_t new_data_off = align128(cursor);
+        if (!pread_exact(fd_, dst_base + new_data_off, (size_t)d.data_bytes,
+                         src_slab_off + d.data_offset)) {
+            return fail(fmt("pread failed for dense tensor '%s'", d.name));
+        }
+        cursor = new_data_off + d.data_bytes;
+        uint64_t new_scale_off = 0;
+        if (d.scale_bytes > 0) {
+            new_scale_off = align128(cursor);
+            if (!pread_exact(fd_, dst_base + new_scale_off, (size_t)d.scale_bytes,
+                             src_slab_off + d.scale_offset)) {
+                return fail(fmt("pread failed for dense scales '%s'", d.name));
+            }
+            cursor = new_scale_off + d.scale_bytes;
+        }
+        d.slab_id = 0;
+        d.data_offset = new_data_off;
+        d.scale_offset = new_scale_off;
+        tensors_.emplace(std::string(d.name, name_len), d);
+        tensor_order_.push_back(d);
+    }
+
+    close(fd_);
+    fd_ = -1;
+
+    slabs_.resize(1);
+    slabs_[0].slab_id = 0;
+    slabs_[0].file_offset = 0;
+    slabs_[0].byte_size = dense_total;
+    slabs_[0].cpu_base = dst_base;
+    slabs_[0].buffer = dense_buf;
+    device_ = device;
+    mapped_bytes_ = dense_total;
+    return true;
+}
 #endif
 
 } // namespace machonk
