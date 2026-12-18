@@ -310,6 +310,7 @@ struct Engine::Impl {
     id<MTLBuffer> b_gdp_decay_beta = nil;
     id<MTLBuffer> b_gdp_y = nil;
     id<MTLBuffer> b_gdp_o_in = nil;
+    id<MTLBuffer> b_gdp_prep = nil;
 
     id<MTLBuffer> b_dsa_qkv = nil;
     id<MTLBuffer> b_dsa_ln_x = nil;
@@ -941,8 +942,6 @@ struct Engine::Impl {
             dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
         }
         {
-            set_pipe(ctx, "gdp_recurrent_update");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
             GdpRecurrentParams p{};
             p.T = T;
             p.num_heads = gdp_H;
@@ -952,15 +951,38 @@ struct Engine::Impl {
             p.save_snapshots = verify_mode ? 1u : 0u;
             p.q_scale = 1.0f / std::sqrt((float)gdp_dk);
             p.l2_eps = 1e-6f;
-            set_params(e, p);
-            bind(e, b_gdp_conv, 0, 1);
-            bind(e, b_gdp_decay_beta, 0, 2);
-            bind_desc(e, bw.gdp_A_log, 3);
-            bind_desc(e, bw.gdp_dt_bias, 4);
-            bind(e, st.ssm_state, 0, 5);
-            bind(e, b_gdp_y, 0, 6);
-            bind(e, st.ssm_snap, 0, 7);
-            dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+            if (T > 4 && !verify_mode) {
+                set_pipe(ctx, "gdp_prep_norms");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_gdp_conv, 0, 1);
+                bind(e, b_gdp_decay_beta, 0, 2);
+                bind_desc(e, bw.gdp_A_log, 3);
+                bind_desc(e, bw.gdp_dt_bias, 4);
+                bind(e, b_gdp_prep, 0, 5);
+                dispatch(e, T * gdp_H, 1, 1, 128);
+
+                set_pipe(ctx, "gdp_recurrent_update_fast");
+                e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_gdp_conv, 0, 1);
+                bind(e, b_gdp_prep, 0, 2);
+                bind(e, st.ssm_state, 0, 3);
+                bind(e, b_gdp_y, 0, 4);
+                dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+            } else {
+                set_pipe(ctx, "gdp_recurrent_update");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_gdp_conv, 0, 1);
+                bind(e, b_gdp_decay_beta, 0, 2);
+                bind_desc(e, bw.gdp_A_log, 3);
+                bind_desc(e, bw.gdp_dt_bias, 4);
+                bind(e, st.ssm_state, 0, 5);
+                bind(e, b_gdp_y, 0, 6);
+                bind(e, st.ssm_snap, 0, 7);
+                dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+            }
         }
         {
             set_pipe(ctx, "gdp_gated_rms_norm");
@@ -1658,7 +1680,8 @@ struct Engine::Impl {
             "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
             "linear_mxfp3_gemm_nax", "linear_mxfp3_gemm_nax_preq",
             "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
-            "gdp_recurrent_update", "gdp_gated_rms_norm", "dsa_kv_write_f16",
+            "gdp_prep_norms", "gdp_recurrent_update", "gdp_recurrent_update_fast",
+            "gdp_gated_rms_norm", "dsa_kv_write_f16",
             "dsa_indexer_k_norm_write", "dsa_indexer_topk", "dsa_sparse_mqa_fwd",
             "dsa_mqa_decode_splitk", "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
@@ -1707,6 +1730,7 @@ struct Engine::Impl {
         alloc(b_gdp_conv, "gdp_conv", (size_t)C * gdp_conv_dim * half);
         alloc(b_gdp_gate, "gdp_gate", (size_t)C * gdp_gdim * half);
         alloc(b_gdp_decay_beta, "gdp_decay_beta", (size_t)C * gdp_db_dim * f32);
+        alloc(b_gdp_prep, "gdp_prep", (size_t)C * gdp_H * (2u + 2u * gdp_R) * f32);
         alloc(b_gdp_y, "gdp_y", (size_t)C * gdp_gdim * half);
         alloc(b_gdp_o_in, "gdp_o_in", (size_t)C * gdp_gdim * half);
 
@@ -2502,16 +2526,33 @@ struct Engine::Impl {
                         bind(e, st.conv_state, 0, 3); bind(e, b_gdp_conv, 0, 4);
                         dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
 
-                        set_pipe(ctx, "gdp_recurrent_update");
-                        e = ctx.compute();
                         GdpRecurrentParams rp{T, gdp_H, gdp_dk, gdp_dv, gdp_R, 0,
                                               1.0f / std::sqrt((float)gdp_dk), 1e-6f};
-                        set_params(e, rp);
-                        bind(e, b_gdp_conv, 0, 1); bind(e, b_gdp_decay_beta, 0, 2);
-                        bind_desc(e, bw.gdp_A_log, 3); bind_desc(e, bw.gdp_dt_bias, 4);
-                        bind(e, st.ssm_state, 0, 5); bind(e, b_gdp_y, 0, 6);
-                        bind(e, st.ssm_snap, 0, 7);
-                        dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+                        if (T > 4) {
+                            set_pipe(ctx, "gdp_prep_norms");
+                            e = ctx.compute();
+                            set_params(e, rp);
+                            bind(e, b_gdp_conv, 0, 1); bind(e, b_gdp_decay_beta, 0, 2);
+                            bind_desc(e, bw.gdp_A_log, 3); bind_desc(e, bw.gdp_dt_bias, 4);
+                            bind(e, b_gdp_prep, 0, 5);
+                            dispatch(e, T * gdp_H, 1, 1, 128);
+
+                            set_pipe(ctx, "gdp_recurrent_update_fast");
+                            e = ctx.compute();
+                            set_params(e, rp);
+                            bind(e, b_gdp_conv, 0, 1); bind(e, b_gdp_prep, 0, 2);
+                            bind(e, st.ssm_state, 0, 3); bind(e, b_gdp_y, 0, 4);
+                            dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+                        } else {
+                            set_pipe(ctx, "gdp_recurrent_update");
+                            e = ctx.compute();
+                            set_params(e, rp);
+                            bind(e, b_gdp_conv, 0, 1); bind(e, b_gdp_decay_beta, 0, 2);
+                            bind_desc(e, bw.gdp_A_log, 3); bind_desc(e, bw.gdp_dt_bias, 4);
+                            bind(e, st.ssm_state, 0, 5); bind(e, b_gdp_y, 0, 6);
+                            bind(e, st.ssm_snap, 0, 7);
+                            dispatch(e, gdp_H, ceil_div(gdp_dv, 16), 1, 128);
+                        }
 
                         set_pipe(ctx, "gdp_gated_rms_norm");
                         e = ctx.compute();

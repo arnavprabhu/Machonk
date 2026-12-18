@@ -247,6 +247,207 @@ kernel void gdp_recurrent_update(constant GdpRecurrentParams& p [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
+// Parallel precomputation of GDP per-(t, head) decay, betas, and Q/K L2 norms
+// Eliminates all 6 threadgroup barriers & transcendentals from gdp_recurrent!
+// Grid: (T * num_heads, 1, 1), threads = 128
+// prep layout per (t, head): [dec, iq, beta_0..beta_{R-1}, ik_0..ik_{R-1}]
+// ---------------------------------------------------------------------------
+kernel void gdp_prep_norms(constant GdpRecurrentParams& p [[buffer(0)]],
+                           device const half* qkv [[buffer(1)]],
+                           device const float* decay_beta [[buffer(2)]],
+                           device const float* A_log [[buffer(3)]],
+                           device const float* dt_bias [[buffer(4)]],
+                           device float* prep [[buffer(5)]],
+                           uint tgid [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    uint H = p.num_heads;
+    uint t = tgid / H;
+    uint head = tgid % H;
+    if (t >= p.T) return;
+
+    uint QK = p.qk_dim;
+    uint V = p.v_dim;
+    uint R = p.num_householder;
+    uint64_t row_stride = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) +
+                          uint64_t(H) * uint64_t(R) * uint64_t(V);
+    uint64_t db_stride = uint64_t(H) * uint64_t(1u + R);
+    uint64_t row_base = uint64_t(t) * row_stride;
+    uint64_t k_row_base = row_base + uint64_t(H) * uint64_t(QK);
+    uint64_t prep_base = uint64_t(tgid) * uint64_t(2u + 2u * R);
+
+    threadgroup float sm_red[4];
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    // Q L2 norm
+    uint64_t qb = row_base + uint64_t(head) * uint64_t(QK);
+    float qv = (tid < QK) ? float(qkv[qb + tid]) : 0.0f;
+    float wq = simd_sum(qv * qv);
+    if (lane == 0u) sm_red[warp] = wq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float qsum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
+        float decay_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(head)];
+        float dec = exp(-exp(A_log[head]) * mchk_softplus(decay_logit + dt_bias[head]));
+        prep[prep_base + 0u] = dec;
+        prep[prep_base + 1u] = rsqrt(qsum + p.l2_eps) * p.q_scale;
+    }
+
+    for (uint r = 0u; r < R; ++r) {
+        uint64_t kb = k_row_base + (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(QK);
+        float kv = (tid < QK) ? float(qkv[kb + tid]) : 0.0f;
+        float wk = simd_sum(kv * kv);
+        if (lane == 0u) sm_red[warp] = wk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float ksum = (sm_red[0] + sm_red[1]) + (sm_red[2] + sm_red[3]);
+            float beta_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(H) +
+                                          uint64_t(head) * uint64_t(R) + uint64_t(r)];
+            prep[prep_base + 2u + r] = mchk_sigmoid(beta_logit);
+            prep[prep_base + 2u + R + r] = rsqrt(ksum + p.l2_eps);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZERO-BARRIER, ZERO-SMEM GDP recurrent state update (Prefill T > 4)
+// Grid: (num_heads, ceil(v_dim/16), 1), threads = 128
+// ---------------------------------------------------------------------------
+kernel void gdp_recurrent_update_fast(constant GdpRecurrentParams& p [[buffer(0)]],
+                                      device const half* qkv [[buffer(1)]],
+                                      device const float* prep [[buffer(2)]],
+                                      device float* state [[buffer(3)]],
+                                      device half* y_out [[buffer(4)]],
+                                      uint2 tgid [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    uint head = tgid.x;
+    uint H = p.num_heads;
+    uint QK = p.qk_dim;
+    uint V = p.v_dim;
+    uint R = p.num_householder;
+
+    uint v = tgid.y * 16u + (tid >> 3u);
+    uint qlane = tid & 7u;
+    uint qbase = qlane * 16u;
+    bool v_valid = (v < V);
+    if (!v_valid) return;
+    bool full_qk = (QK == 128u);
+
+    float4 S0 = float4(0.0f), S1 = float4(0.0f), S2 = float4(0.0f), S3 = float4(0.0f);
+    uint64_t state_row = (uint64_t(head) * uint64_t(V) + uint64_t(v)) * uint64_t(QK);
+    if (full_qk) {
+        device const float4* sp = reinterpret_cast<device const float4*>(state + state_row + qbase);
+        S0 = sp[0]; S1 = sp[1]; S2 = sp[2]; S3 = sp[3];
+    } else {
+        float tmp[16];
+        for (uint i = 0u; i < 16u; ++i) {
+            uint q = qbase + i;
+            tmp[i] = (q < QK) ? state[state_row + q] : 0.0f;
+        }
+        S0 = float4(tmp[0], tmp[1], tmp[2], tmp[3]);
+        S1 = float4(tmp[4], tmp[5], tmp[6], tmp[7]);
+        S2 = float4(tmp[8], tmp[9], tmp[10], tmp[11]);
+        S3 = float4(tmp[12], tmp[13], tmp[14], tmp[15]);
+    }
+
+    uint64_t row_stride = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) +
+                          uint64_t(H) * uint64_t(R) * uint64_t(V);
+    uint64_t prep_stride = uint64_t(2u + 2u * R);
+    uint64_t q_off_h = uint64_t(head) * uint64_t(QK);
+    uint64_t k_off_h = uint64_t(H) * uint64_t(QK) + uint64_t(head) * uint64_t(R) * uint64_t(QK);
+    uint64_t v_off_h = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) + uint64_t(head) * uint64_t(R) * uint64_t(V);
+
+    if (full_qk) {
+        for (uint t = 0u; t < p.T; ++t) {
+            uint64_t row_base = uint64_t(t) * row_stride;
+            uint64_t pb = (uint64_t(t) * uint64_t(H) + uint64_t(head)) * prep_stride;
+            float dec = prep[pb + 0u];
+            float iq = prep[pb + 1u];
+            S0 *= dec; S1 *= dec; S2 *= dec; S3 *= dec;
+
+            for (uint r = 0u; r < R; ++r) {
+                float beta = prep[pb + 2u + r];
+                float ik = prep[pb + 2u + R + r];
+                device const half4* kp = reinterpret_cast<device const half4*>(
+                    qkv + row_base + k_off_h + uint64_t(r) * uint64_t(QK) + qbase);
+                float4 k0 = float4(kp[0]), k1 = float4(kp[1]), k2 = float4(kp[2]), k3 = float4(kp[3]);
+                float part = dot(S0, k0) + dot(S1, k1) + dot(S2, k2) + dot(S3, k3);
+                part += simd_shuffle_xor(part, ushort(4));
+                part += simd_shuffle_xor(part, ushort(2));
+                part += simd_shuffle_xor(part, ushort(1));
+                float vin = float(qkv[row_base + v_off_h + uint64_t(r) * uint64_t(V) + uint64_t(v)]);
+                float dfac = beta * (vin - part * ik) * ik;
+                S0 = fma(k0, float4(dfac), S0);
+                S1 = fma(k1, float4(dfac), S1);
+                S2 = fma(k2, float4(dfac), S2);
+                S3 = fma(k3, float4(dfac), S3);
+            }
+
+            device const half4* qp = reinterpret_cast<device const half4*>(qkv + row_base + q_off_h + qbase);
+            float ypart = dot(S0, float4(qp[0])) + dot(S1, float4(qp[1]))
+                        + dot(S2, float4(qp[2])) + dot(S3, float4(qp[3]));
+            ypart += simd_shuffle_xor(ypart, ushort(4));
+            ypart += simd_shuffle_xor(ypart, ushort(2));
+            ypart += simd_shuffle_xor(ypart, ushort(1));
+            if (qlane == 0u) {
+                y_out[(uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] =
+                    half(ypart * iq);
+            }
+        }
+        device float4* dp = reinterpret_cast<device float4*>(state + state_row + qbase);
+        dp[0] = S0; dp[1] = S1; dp[2] = S2; dp[3] = S3;
+    } else {
+        for (uint t = 0u; t < p.T; ++t) {
+            uint64_t row_base = uint64_t(t) * row_stride;
+            uint64_t pb = (uint64_t(t) * uint64_t(H) + uint64_t(head)) * prep_stride;
+            float dec = prep[pb + 0u];
+            float iq = prep[pb + 1u];
+            S0 *= dec; S1 *= dec; S2 *= dec; S3 *= dec;
+
+            for (uint r = 0u; r < R; ++r) {
+                float beta = prep[pb + 2u + r];
+                float ik = prep[pb + 2u + R + r];
+                uint64_t kb = row_base + k_off_h + uint64_t(r) * uint64_t(QK);
+                float kt[16];
+                for (uint i = 0u; i < 16u; ++i) kt[i] = (qbase + i < QK) ? float(qkv[kb + qbase + i]) : 0.0f;
+                float4 k0(kt[0], kt[1], kt[2], kt[3]), k1(kt[4], kt[5], kt[6], kt[7]);
+                float4 k2(kt[8], kt[9], kt[10], kt[11]), k3(kt[12], kt[13], kt[14], kt[15]);
+                float part = dot(S0, k0) + dot(S1, k1) + dot(S2, k2) + dot(S3, k3);
+                part += simd_shuffle_xor(part, ushort(4));
+                part += simd_shuffle_xor(part, ushort(2));
+                part += simd_shuffle_xor(part, ushort(1));
+                float vin = float(qkv[row_base + v_off_h + uint64_t(r) * uint64_t(V) + uint64_t(v)]);
+                float dfac = beta * (vin - part * ik) * ik;
+                S0 = fma(k0, float4(dfac), S0);
+                S1 = fma(k1, float4(dfac), S1);
+                S2 = fma(k2, float4(dfac), S2);
+                S3 = fma(k3, float4(dfac), S3);
+            }
+
+            uint64_t qb = row_base + q_off_h;
+            float qt[16];
+            for (uint i = 0u; i < 16u; ++i) qt[i] = (qbase + i < QK) ? float(qkv[qb + qbase + i]) : 0.0f;
+            float ypart = dot(S0, float4(qt[0], qt[1], qt[2], qt[3]))
+                        + dot(S1, float4(qt[4], qt[5], qt[6], qt[7]))
+                        + dot(S2, float4(qt[8], qt[9], qt[10], qt[11]))
+                        + dot(S3, float4(qt[12], qt[13], qt[14], qt[15]));
+            ypart += simd_shuffle_xor(ypart, ushort(4));
+            ypart += simd_shuffle_xor(ypart, ushort(2));
+            ypart += simd_shuffle_xor(ypart, ushort(1));
+            if (qlane == 0u) {
+                y_out[(uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] =
+                    half(ypart * iq);
+            }
+        }
+        float tmp[16] = {S0.x, S0.y, S0.z, S0.w, S1.x, S1.y, S1.z, S1.w,
+                         S2.x, S2.y, S2.z, S2.w, S3.x, S3.y, S3.z, S3.w};
+        for (uint i = 0u; i < 16u; ++i) {
+            if (qbase + i < QK) state[state_row + qbase + i] = tmp[i];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Gated Group RMSNorm (norm_before_gate = false)
 // z = y * silu(gate); per-group RMSNorm(z); out = z_norm * weight
 // ---------------------------------------------------------------------------
