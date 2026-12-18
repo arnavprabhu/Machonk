@@ -12,3 +12,8 @@ ref/
 __pycache__/
 *.pyc
 .DS_Store
+eval/*.bin
+eval/*.npz
+eval/*.mchk
+eval/layer_dumps/
+eval/tiny_layer_dumps/

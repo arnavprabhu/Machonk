@@ -1,0 +1,269 @@
+// ============================================================================
+// Machonk gdp.metal -- Gated DeltaProduct linear-attention kernels.
+//
+// Binding tables:
+//
+// gdp_causal_conv1d_silu   (GdpConvParams p)
+//   [[buffer(0)]] constant GdpConvParams& p
+//       p.pad0 is an optional source row stride in half elements for `x`
+//       (0 => p.conv_dim). Output `y` is always compact [T, conv_dim].
+//   [[buffer(1)]] device const half* x             // [T, conv_dim] strided by x_stride
+//   [[buffer(2)]] device const half* conv_weight   // [conv_dim, 4] fp16
+//   [[buffer(3)]] device half* conv_state          // [num_slots, conv_dim, 3] fp16
+//   [[buffer(4)]] device half* y                   // [T, conv_dim] fp16
+//   grid = (ceil(conv_dim/256), 1, 1), threads = 256
+//   State slot layout: slot = p.state_slot, state[slot*conv_dim*3 + d*3 + k],
+//   k=0 oldest .. k=2 newest. is_prefill!=0 resets history to zero.
+//
+// gdp_recurrent_update   (GdpRecurrentParams p)
+//   [[buffer(0)]] constant GdpRecurrentParams& p
+//   [[buffer(1)]] device const half* qkv           // fused [T, conv_dim] after conv+SiLU
+//              q: [T, H, qk_dim]
+//              k: [T, H, R, qk_dim] starting at column H*qk_dim
+//              v: [T, H, R, v_dim]  starting at column H*qk_dim*(1+R)
+//   [[buffer(2)]] device const float* decay_beta  // [T, H*(1+R)] fp32:
+//              decay logits at columns [0..H-1],
+//              beta logits at columns [H + h*R + r]
+//   [[buffer(3)]] device const float* A_log       // [H] fp32
+//   [[buffer(4)]] device const float* dt_bias     // [H] fp32
+//   [[buffer(5)]] device float* state             // [H, v_dim, qk_dim] fp32 (in/out)
+//   [[buffer(6)]] device half* y                  // [T, H, v_dim] fp16
+//   [[buffer(7)]] device float* snapshots         // [T, H, v_dim, qk_dim] fp32 if
+//                                                 //   save_snapshots!=0 else dummy
+//   grid = (num_heads, 1, 1), threads = 128
+//   Requires v_dim <= 64, qk_dim <= 128.
+//
+// gdp_gated_rms_norm   (RmsNormParams p: T, D, eps, group_size)
+//   [[buffer(0)]] constant RmsNormParams& p
+//   [[buffer(1)]] device const half* y            // [T, D] fp16
+//   [[buffer(2)]] device const half* gate         // [T, D] fp16 (row stride below)
+//   [[buffer(3)]] device const float* weight      // [D] fp32
+//   [[buffer(4)]] device half* out                // [T, D] fp16
+//   [[buffer(5)]] constant uint& gate_row_stride  // 0 => D (allows fused gate slice)
+//   grid = (T * (D / group_size), 1, 1), threads = 64
+//   Requires 1 <= group_size <= 64 (0 or >64 is clamped to min(D,64) -> 64 for D>=64).
+// ============================================================================
+
+#include "machonk_common.h"
+
+// ---------------------------------------------------------------------------
+// Causal depthwise conv1d (K=4, left zero-pad, no bias) + SiLU, rolling state
+// ---------------------------------------------------------------------------
+kernel void gdp_causal_conv1d_silu(constant GdpConvParams& p [[buffer(0)]],
+                                   device const half* x [[buffer(1)]],
+                                   device const half* conv_weight [[buffer(2)]],
+                                   device half* conv_state [[buffer(3)]],
+                                   device half* y [[buffer(4)]],
+                                   uint tgid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint conv_dim = p.conv_dim;
+    uint d = tgid * 256u + tid;
+    if (d >= conv_dim) return;
+    uint x_stride = (p.pad0 != 0u) ? p.pad0 : conv_dim;
+    uint64_t wbase = uint64_t(d) * 4ull;
+    float w0 = float(conv_weight[wbase + 0ull]);
+    float w1 = float(conv_weight[wbase + 1ull]);
+    float w2 = float(conv_weight[wbase + 2ull]);
+    float w3 = float(conv_weight[wbase + 3ull]);
+
+    uint64_t slot_base = uint64_t(p.state_slot) * uint64_t(conv_dim) * 3ull;
+    uint64_t sptr = slot_base + uint64_t(d) * 3ull;
+    float c0, c1, c2;
+    if (p.is_prefill != 0u) {
+        c0 = 0.0f; c1 = 0.0f; c2 = 0.0f;
+    } else {
+        c0 = float(conv_state[sptr + 0ull]);
+        c1 = float(conv_state[sptr + 1ull]);
+        c2 = float(conv_state[sptr + 2ull]);
+    }
+
+    for (uint t = 0u; t < p.T; ++t) {
+        float xv = float(x[uint64_t(t) * uint64_t(x_stride) + uint64_t(d)]);
+        float acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * xv;
+        y[uint64_t(t) * uint64_t(conv_dim) + uint64_t(d)] = half(mchk_silu(acc));
+        c0 = c1;
+        c1 = c2;
+        c2 = xv;
+    }
+
+    conv_state[sptr + 0ull] = half(c0);
+    conv_state[sptr + 1ull] = half(c1);
+    conv_state[sptr + 2ull] = half(c2);
+}
+
+// ---------------------------------------------------------------------------
+// GDP recurrent state update + q read (one threadgroup per head)
+// ---------------------------------------------------------------------------
+kernel void gdp_recurrent_update(constant GdpRecurrentParams& p [[buffer(0)]],
+                                 device const half* qkv [[buffer(1)]],
+                                 device const float* decay_beta [[buffer(2)]],
+                                 device const float* A_log [[buffer(3)]],
+                                 device const float* dt_bias [[buffer(4)]],
+                                 device float* state [[buffer(5)]],
+                                 device half* y_out [[buffer(6)]],
+                                 device float* snapshots [[buffer(7)]],
+                                 uint head [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    uint H = p.num_heads;
+    uint QK = p.qk_dim;
+    uint V = p.v_dim;
+    uint R = p.num_householder;
+
+    // 128 threads: 2 threads per value row (pair of 64 q columns each)
+    uint v = tid >> 1u;          // 0..63
+    uint qhalf = tid & 1u;       // 0/1
+    uint qbase = qhalf * 64u;
+    bool v_valid = (v < V);
+
+    threadgroup float sm_k[128];
+    threadgroup float sm_q[128];
+    threadgroup float sm_red[4];
+
+    float S[64];
+    uint64_t state_head_base = uint64_t(head) * uint64_t(V) * uint64_t(QK);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 64u; ++i) {
+        uint q = qbase + i;
+        if (v_valid && q < QK) {
+            S[i] = state[state_head_base + uint64_t(v) * uint64_t(QK) + uint64_t(q)];
+        } else {
+            S[i] = 0.0f;
+        }
+    }
+
+    uint64_t row_stride = uint64_t(H) * uint64_t(QK) * uint64_t(1u + R) +
+                          uint64_t(H) * uint64_t(R) * uint64_t(V);
+    uint64_t db_stride = uint64_t(H) * uint64_t(1u + R);
+    float a_exp = exp(A_log[head]);
+    float dtb = dt_bias[head];
+
+    for (uint t = 0u; t < p.T; ++t) {
+        uint64_t row_base = uint64_t(t) * row_stride;
+        // 1. decay state
+        float decay_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(head)];
+        float g = -a_exp * mchk_softplus(decay_logit + dtb);
+        float dec = exp(g);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 64u; ++i) S[i] *= dec;
+
+        uint64_t k_row_base = row_base + uint64_t(H) * uint64_t(QK);
+        uint64_t v_row_base = row_base + uint64_t(H) * uint64_t(QK) * uint64_t(1u + R);
+
+        // 2. householder updates
+        for (uint r = 0u; r < R; ++r) {
+            uint64_t kb = k_row_base +
+                          (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(QK);
+            float kval = (tid < QK) ? float(qkv[kb + uint64_t(tid)]) : 0.0f;
+            sm_k[tid] = kval;
+
+            float ksum = mchk_block_reduce_sum(kval * kval, tid, 128u, sm_red);
+            float ik = rsqrt(ksum + p.l2_eps);
+
+            float partial = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 64u; ++i) {
+                partial = fma(S[i], sm_k[qbase + i], partial);
+            }
+            float partner = simd_shuffle_xor(partial, ushort(1));
+            float vhat = (partial + partner) * ik;
+
+            uint64_t vb = v_row_base +
+                          (uint64_t(head) * uint64_t(R) + uint64_t(r)) * uint64_t(V);
+            float vin = v_valid ? float(qkv[vb + uint64_t(v)]) : 0.0f;
+            float beta_logit = decay_beta[uint64_t(t) * db_stride + uint64_t(H) +
+                                          uint64_t(head) * uint64_t(R) + uint64_t(r)];
+            float beta = mchk_sigmoid(beta_logit);
+            float delta = v_valid ? (beta * (vin - vhat)) : 0.0f;
+            float dfac = delta * ik;
+
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 64u; ++i) {
+                S[i] = fma(dfac, sm_k[qbase + i], S[i]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 3. q read -> y[t, h, v]
+        uint64_t qb = row_base + uint64_t(head) * uint64_t(QK);
+        float qval = (tid < QK) ? float(qkv[qb + uint64_t(tid)]) : 0.0f;
+        sm_q[tid] = qval;
+
+        float qsum = mchk_block_reduce_sum(qval * qval, tid, 128u, sm_red);
+        float iq = rsqrt(qsum + p.l2_eps) * p.q_scale;
+
+        float ypart = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 64u; ++i) {
+            ypart = fma(S[i], sm_q[qbase + i], ypart);
+        }
+        float ypartner = simd_shuffle_xor(ypart, ushort(1));
+        float yval = (ypart + ypartner) * iq;
+
+        if (v_valid && qhalf == 0u) {
+            y_out[(uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) + uint64_t(v)] =
+                half(yval);
+        }
+
+        // 4. optional post-token snapshot
+        if (p.save_snapshots != 0u) {
+            uint64_t snap_base = ((uint64_t(t) * uint64_t(H) + uint64_t(head)) * uint64_t(V) +
+                                  uint64_t(v)) * uint64_t(QK);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 64u; ++i) {
+                uint q = qbase + i;
+                if (v_valid && q < QK) snapshots[snap_base + uint64_t(q)] = S[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // store final state
+    if (v_valid) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 64u; ++i) {
+            uint q = qbase + i;
+            if (q < QK) {
+                state[state_head_base + uint64_t(v) * uint64_t(QK) + uint64_t(q)] = S[i];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gated Group RMSNorm (norm_before_gate = false)
+// z = y * silu(gate); per-group RMSNorm(z); out = z_norm * weight
+// ---------------------------------------------------------------------------
+kernel void gdp_gated_rms_norm(constant RmsNormParams& p [[buffer(0)]],
+                               device const half* y_in [[buffer(1)]],
+                               device const half* gate_in [[buffer(2)]],
+                               device const float* weight [[buffer(3)]],
+                               device half* out [[buffer(4)]],
+                               constant uint& gate_row_stride [[buffer(5)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm_red[2];
+    uint D = p.D;
+    uint G = p.group_size;
+    if (G == 0u || G > 64u) G = min(D, 64u);
+    if (G == 0u) return;
+    uint ngroups = D / G;
+    uint row = tgid / ngroups;
+    uint g = tgid % ngroups;
+    if (row >= p.T) return;
+    uint gstride = (gate_row_stride != 0u) ? gate_row_stride : D;
+
+    bool active = (tid < G);
+    uint d = g * G + tid;
+    float z = 0.0f;
+    if (active) {
+        float yv = float(y_in[uint64_t(row) * uint64_t(D) + uint64_t(d)]);
+        float gv = float(gate_in[uint64_t(row) * uint64_t(gstride) + uint64_t(d)]);
+        z = yv * mchk_silu(gv);
+    }
+    float total = mchk_block_reduce_sum(z * z, tid, 64u, sm_red);
+    if (active) {
+        float inv = rsqrt(total / float(G) + p.eps);
+        out[uint64_t(row) * uint64_t(D) + uint64_t(d)] =
+            half(z * inv * weight[d]);
+    }
+}

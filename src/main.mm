@@ -1,0 +1,672 @@
+// Machonk CLI: generation, logits dumping, benchmarking, and layer verification.
+
+#import <Foundation/Foundation.h>
+
+#include "machonk/engine.h"
+#include "machonk/tokenizer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace machonk;
+
+namespace {
+
+double now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+uint64_t rng_next(uint64_t& s) {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return s * 2685821657736338717ULL;
+}
+
+int32_t sample_token(const float* logits, int32_t V, const SampleConfig& sc, uint64_t& rng) {
+    if (sc.temperature <= 1e-6f) {
+        int32_t best = 0;
+        float bv = logits[0];
+        for (int32_t i = 1; i < V; i++) {
+            if (logits[i] > bv) { bv = logits[i]; best = i; }
+        }
+        return best;
+    }
+    const float inv_t = 1.0f / sc.temperature;
+    float maxv = logits[0];
+    for (int32_t i = 1; i < V; i++) maxv = std::max(maxv, logits[i]);
+    double sum = 0.0;
+    static thread_local std::vector<double> probs;
+    probs.assign((size_t)V, 0.0);
+    for (int32_t i = 0; i < V; i++) {
+        double p = std::exp((double)((logits[i] - maxv) * inv_t));
+        probs[(size_t)i] = p;
+        sum += p;
+    }
+    double u = (double)(rng_next(rng) >> 11) * (1.0 / 9007199254740992.0) * sum;
+    double acc = 0.0;
+    for (int32_t i = 0; i < V; i++) {
+        acc += probs[(size_t)i];
+        if (u <= acc) return i;
+    }
+    return V - 1;
+}
+
+std::vector<int32_t> parse_int_list(const std::string& s) {
+    std::vector<int32_t> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ',') {
+            if (!cur.empty()) { out.push_back(std::atoi(cur.c_str())); cur.clear(); }
+        } else if (c >= '0' && c <= '9') {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(std::atoi(cur.c_str()));
+    return out;
+}
+
+const char* g_argv0 = nullptr;
+
+std::string default_metallib_path() {
+    // Prefer $MACHONK_METALLIB, then <exe dir>/machonk.metallib, then build path.
+    const char* env = getenv("MACHONK_METALLIB");
+    if (env && *env) return std::string(env);
+    std::string p = g_argv0 ? g_argv0 : "";
+    auto slash = p.find_last_of('/');
+    if (slash != std::string::npos) {
+        std::string cand = p.substr(0, slash + 1) + "machonk.metallib";
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[NSString stringWithUTF8String:cand.c_str()]])
+            return cand;
+    }
+    return MACHONK_DEFAULT_METALLIB;
+}
+
+struct Args {
+    std::string model_path;
+    std::string tokenizer_path;
+    std::string prompt;
+    std::string prompts_path;
+    std::string out_path;
+    std::string metallib_path;
+    std::string verify_dir;
+    std::string tokens_str;
+    std::string prefill_lens_str = "512,4096,32768,131072";
+    int max_tokens = 64;
+    int mtp = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0xC0FFEE123456789ULL;
+    int decode_steps = 64;
+    int decode_context = 4096;
+    int chunk = 512;
+    int max_seq_len = 131072 + 4096;
+    int prefill_logit_rows = 1;
+    bool dump_logits = false;
+    bool bench = false;
+    bool help = false;
+    bool verbose = false;
+};
+
+void print_usage() {
+    fprintf(stderr,
+        "Machonk engine CLI\n"
+        "  machonk --model <model.mchk> --tokenizer <tekken.json> --prompt \"...\" --max-tokens N [--mtp 0..6] [--temp 0.0]\n"
+        "  machonk --model <model.mchk> --tokenizer <tekken.json> --dump-logits --prompts <eval/prompts.json> --out <logits.bin>\n"
+        "  machonk --model <model.mchk> --bench --prefill-lens 512,4096,32768,131072 --decode-steps 64 [--mtp 0|4]\n"
+        "  machonk --model <model.mchk> --verify-layers <dir> --tokens 1,2,3,4\n"
+        "Optional: --metallib <path> --chunk <N> --max-seq-len <N> --decode-context <N> --seed <N> --verbose\n");
+}
+
+bool parse_args(int argc, char** argv, Args& a) {
+    for (int i = 1; i < argc; i++) {
+        std::string k = argv[i];
+        auto need = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", name);
+                exit(2);
+            }
+            return argv[++i];
+        };
+        if (k == "--model") a.model_path = need("--model");
+        else if (k == "--tokenizer") a.tokenizer_path = need("--tokenizer");
+        else if (k == "--prompt") a.prompt = need("--prompt");
+        else if (k == "--prompts") a.prompts_path = need("--prompts");
+        else if (k == "--out") a.out_path = need("--out");
+        else if (k == "--metallib") a.metallib_path = need("--metallib");
+        else if (k == "--verify-layers") a.verify_dir = need("--verify-layers");
+        else if (k == "--tokens") a.tokens_str = need("--tokens");
+        else if (k == "--prefill-lens") a.prefill_lens_str = need("--prefill-lens");
+        else if (k == "--decode-steps") a.decode_steps = std::atoi(need("--decode-steps"));
+        else if (k == "--decode-context") a.decode_context = std::atoi(need("--decode-context"));
+        else if (k == "--max-tokens") a.max_tokens = std::atoi(need("--max-tokens"));
+        else if (k == "--mtp") a.mtp = std::atoi(need("--mtp"));
+        else if (k == "--temp") a.temperature = (float)std::atof(need("--temp"));
+        else if (k == "--seed") a.seed = (uint64_t)std::strtoull(need("--seed"), nullptr, 10);
+        else if (k == "--chunk") a.chunk = std::atoi(need("--chunk"));
+        else if (k == "--max-seq-len") a.max_seq_len = std::atoi(need("--max-seq-len"));
+        else if (k == "--dump-logits") a.dump_logits = true;
+        else if (k == "--bench") a.bench = true;
+        else if (k == "--help" || k == "-h") a.help = true;
+        else if (k == "--verbose") a.verbose = true;
+        else {
+            fprintf(stderr, "unknown argument: %s\n", k.c_str());
+            return false;
+        }
+    }
+    if (a.mtp < 0 || a.mtp > 6) {
+        fprintf(stderr, "--mtp must be in 0..6\n");
+        return false;
+    }
+    return true;
+}
+
+std::string ns_to_std(NSString* s) {
+    if (s == nil) return "";
+    const char* u = [s UTF8String];
+    return u ? std::string(u) : std::string();
+}
+
+struct PromptItem {
+    std::string text;
+    std::vector<int32_t> token_ids;
+    bool has_ids = false;
+};
+
+bool load_prompts_json(const std::string& path, std::vector<PromptItem>& out, std::string* err) {
+    NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
+    if (data == nil) {
+        if (err) *err = "cannot read prompts file: " + path;
+        return false;
+    }
+    NSError* jerr = nil;
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
+    if (root == nil) {
+        if (err) *err = std::string("invalid prompts JSON: ") +
+                        (jerr ? ns_to_std([jerr localizedDescription]) : "parse error");
+        return false;
+    }
+    id arr = nil;
+    if ([root isKindOfClass:[NSArray class]]) {
+        arr = root;
+    } else if ([root isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* d = (NSDictionary*)root;
+        for (NSString* key in @[@"prompts", @"examples", @"items", @"data"]) {
+            id v = d[key];
+            if ([v isKindOfClass:[NSArray class]]) { arr = v; break; }
+        }
+        if (arr == nil) arr = @[root];
+    }
+    if (![arr isKindOfClass:[NSArray class]]) {
+        if (err) *err = "unsupported prompts JSON structure";
+        return false;
+    }
+    auto add_dict = [&](NSDictionary* d) -> bool {
+        PromptItem item;
+        for (NSString* key in @[@"prompt", @"text", @"input"]) {
+            id v = d[key];
+            if ([v isKindOfClass:[NSString class]]) item.text = ns_to_std((NSString*)v);
+        }
+        for (NSString* key in @[@"token_ids", @"input_ids", @"tokens", @"ids"]) {
+            id v = d[key];
+            if ([v isKindOfClass:[NSArray class]]) {
+                item.token_ids.clear();
+                for (id n in (NSArray*)v) item.token_ids.push_back([n intValue]);
+                item.has_ids = true;
+                break;
+            }
+        }
+        if (item.has_ids || !item.text.empty()) {
+            out.push_back(std::move(item));
+            return true;
+        }
+        return false;
+    };
+    for (id item in (NSArray*)arr) {
+        if ([item isKindOfClass:[NSString class]]) {
+            PromptItem p;
+            p.text = ns_to_std((NSString*)item);
+            out.push_back(std::move(p));
+        } else if ([item isKindOfClass:[NSDictionary class]]) {
+            if (!add_dict((NSDictionary*)item)) {
+                if (err) *err = "prompt entry lacks prompt text or token_ids";
+                return false;
+            }
+        } else {
+            if (err) *err = "unsupported prompt entry type";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
+                            id<MTLDevice> __strong& device, id<MTLResidencySet> __strong& res_set) {
+    device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+        fprintf(stderr, "error: no Metal device available\n");
+        return false;
+    }
+    if (args.verbose) {
+        fprintf(stderr, "[machonk] device: %s, maxBufferLength=%.2f GiB, recommendedMaxWorkingSetSize=%.2f GiB\n",
+                [[device name] UTF8String],
+                (double)[device maxBufferLength] / (1024.0 * 1024.0 * 1024.0),
+                (double)[device recommendedMaxWorkingSetSize] / (1024.0 * 1024.0 * 1024.0));
+    }
+    uint64_t max_ws = (uint64_t)[device recommendedMaxWorkingSetSize];
+    MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+    rsd.label = @"machonk.all";
+    rsd.initialCapacity = 512;
+    NSError* rs_err = nil;
+    res_set = [device newResidencySetWithDescriptor:rsd error:&rs_err];
+    if (res_set == nil) {
+        fprintf(stderr, "error: failed to create MTLResidencySet: %s\n",
+                rs_err ? [[rs_err localizedDescription] UTF8String] : "unknown");
+        return false;
+    }
+    (void)max_ws;
+
+    std::string err;
+    if (!model.load(args.model_path, device, res_set, &err)) {
+        fprintf(stderr, "error loading model: %s\n", err.c_str());
+        return false;
+    }
+    if (args.verbose) {
+        fprintf(stderr, "[machonk] loaded %s: %.3f GB, %u slabs, %u tensors\n",
+                args.model_path.c_str(),
+                (double)model.total_file_bytes() / 1e9,
+                model.header().num_slabs, model.header().num_tensors);
+        const MchkConfig& c = model.config();
+        fprintf(stderr, "[machonk] config: dim=%u blocks=%u vocab=%u eps=%.1e streams=%u\n",
+                c.dim, c.num_blocks, c.vocab_size, c.norm_eps, c.num_residual_streams);
+    }
+
+    EngineConfig ec;
+    ec.max_prefill_chunk = args.chunk;
+    ec.max_seq_len = args.max_seq_len;
+    ec.max_mtp = 6;
+    ec.kv_page_size = 64;
+    ec.prefill_logit_rows = args.prefill_logit_rows;
+    ec.metallib_path = args.metallib_path.empty() ? default_metallib_path() : args.metallib_path;
+    ec.verify_layers_dir = args.verify_dir;
+    if (!engine.init(&model, device, res_set, ec, &err)) {
+        fprintf(stderr, "error initializing engine: %s\n", err.c_str());
+        return false;
+    }
+    return true;
+}
+
+int run_generate(const Args& args) {
+    TekkenTokenizer tok;
+    std::string err;
+    if (!tok.load(args.tokenizer_path, &err)) {
+        fprintf(stderr, "error loading tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<int32_t> prompt_ids = tok.encode(args.prompt);
+    if (prompt_ids.empty()) {
+        fprintf(stderr, "error: empty prompt\n");
+        return 1;
+    }
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    engine.setMtpEnabled(args.mtp > 0);
+
+    double t0 = now_ms();
+    if (!engine.prefill(prompt_ids, &err)) {
+        fprintf(stderr, "error during prefill: %s\n", err.c_str());
+        return 1;
+    }
+    double t_prefill = now_ms() - t0;
+
+    SampleConfig sc;
+    sc.temperature = args.temperature;
+    sc.seed = args.seed;
+    uint64_t rng = sc.seed ? sc.seed : 0x9E3779B97F4A7C15ULL;
+    int32_t V = (int32_t)model.config().vocab_size;
+
+    std::vector<int32_t> out_ids;
+    uint64_t draft_rounds = 0, accepted_drafts_total = 0, mtp_committed_total = 0;
+    double t_dec0 = now_ms();
+    int32_t next_tok = sample_token(engine.last_logits(), V, sc, rng);
+    if (args.mtp > 0) {
+        while ((int)out_ids.size() < args.max_tokens) {
+            std::vector<int32_t> accepted;
+            int ndrafts = 0;
+            if (!engine.decode_mtp_step(next_tok, args.mtp, sc, accepted, ndrafts, &err)) {
+                fprintf(stderr, "error during MTP decode: %s\n", err.c_str());
+                return 1;
+            }
+            draft_rounds++;
+            accepted_drafts_total += (uint64_t)ndrafts;
+            mtp_committed_total += accepted.size();
+            for (int32_t t : accepted) {
+                if ((int)out_ids.size() >= args.max_tokens) break;
+                out_ids.push_back(t);
+            }
+            if ((int)out_ids.size() >= args.max_tokens) break;
+            next_tok = sample_token(engine.last_logits(), V, sc, rng);
+        }
+    } else {
+        while ((int)out_ids.size() < args.max_tokens) {
+            out_ids.push_back(next_tok);
+            if ((int)out_ids.size() >= args.max_tokens) break;
+            if (!engine.decode_step(next_tok, &err)) {
+                fprintf(stderr, "error during decode: %s\n", err.c_str());
+                return 1;
+            }
+            next_tok = sample_token(engine.last_logits(), V, sc, rng);
+        }
+    }
+    double t_decode = now_ms() - t_dec0;
+
+    std::string text = tok.decode(out_ids, true);
+    fwrite(text.data(), 1, text.size(), stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    if (args.verbose) {
+        fprintf(stderr, "[generate] token_ids:");
+        for (int32_t t : out_ids) fprintf(stderr, " %d", t);
+        fprintf(stderr, "\n");
+    }
+
+    double decode_tok_s = t_decode > 0 ? (double)out_ids.size() / (t_decode / 1000.0) : 0.0;
+    fprintf(stderr,
+            "[generate] prompt_tokens=%zu generated=%zu prefill=%.1fms decode=%.1fms decode_tok_s=%.2f mtp=%d",
+            prompt_ids.size(), out_ids.size(), t_prefill, t_decode, decode_tok_s, args.mtp);
+    if (args.mtp > 0 && draft_rounds > 0) {
+        fprintf(stderr, " rounds=%llu mean_accepted_tokens_per_step=%.3f mean_accepted_drafts=%.3f",
+                (unsigned long long)draft_rounds,
+                (double)mtp_committed_total / (double)draft_rounds,
+                (double)accepted_drafts_total / (double)draft_rounds);
+    }
+    fprintf(stderr, "\n");
+    return 0;
+}
+
+int run_dump_logits(const Args& args) {
+    std::vector<PromptItem> items;
+    std::string err;
+    if (!load_prompts_json(args.prompts_path, items, &err)) {
+        fprintf(stderr, "error: %s\n", err.c_str());
+        return 1;
+    }
+    TekkenTokenizer tok;
+    if (!args.tokenizer_path.empty()) {
+        if (!tok.load(args.tokenizer_path, &err)) {
+            fprintf(stderr, "error loading tokenizer: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+
+    int32_t V = (int32_t)model.config().vocab_size;
+    // RLOG v1 binary (identical to tools/reference_runner.py --out-logits):
+    //   header: magic "RLOG" (4s), version u32=1, num_prompts u32,
+    //           vocab_size u32, topk_save u32 (=1024)
+    //   per prompt: num_tokens u32, token_ids i32[num_tokens],
+    //               logits f32[min(8,num_tokens), vocab_size] (last rows)
+    std::ofstream out(args.out_path, std::ios::binary);
+    if (!out) {
+        fprintf(stderr, "error: cannot open output %s\n", args.out_path.c_str());
+        return 1;
+    }
+    const char magic[4] = {'R','L','O','G'};
+    uint32_t version = 1, n_prompts = (uint32_t)items.size(), vocab = (uint32_t)V,
+             topk_save = 1024;
+    out.write(magic, 4);
+    out.write(reinterpret_cast<const char*>(&version), 4);
+    out.write(reinterpret_cast<const char*>(&n_prompts), 4);
+    out.write(reinterpret_cast<const char*>(&vocab), 4);
+    out.write(reinterpret_cast<const char*>(&topk_save), 4);
+
+    for (size_t idx = 0; idx < items.size(); idx++) {
+        std::vector<int32_t> ids;
+        if (items[idx].has_ids) {
+            ids = items[idx].token_ids;
+        } else {
+            if (args.tokenizer_path.empty()) {
+                fprintf(stderr, "error: prompt %zu has text but --tokenizer not provided\n", idx);
+                return 1;
+            }
+            ids = tok.encode(items[idx].text);
+        }
+        if (ids.empty()) {
+            fprintf(stderr, "error: prompt %zu encodes to zero tokens\n", idx);
+            return 1;
+        }
+        if ((int)ids.size() > args.max_seq_len) {
+            fprintf(stderr, "error: prompt %zu exceeds max_seq_len\n", idx);
+            return 1;
+        }
+        engine.reset();
+        if (!engine.prefill(ids, &err)) {
+            fprintf(stderr, "error: prompt %zu prefill failed: %s\n", idx, err.c_str());
+            return 1;
+        }
+        uint32_t T = (uint32_t)ids.size();
+        out.write(reinterpret_cast<const char*>(&T), 4);
+        out.write(reinterpret_cast<const char*>(ids.data()), (std::streamsize)T * 4);
+        int n_saved = engine.saved_logit_rows();
+        int expect = (int)std::min<size_t>(8, ids.size());
+        if (n_saved != expect) {
+            fprintf(stderr, "error: engine saved %d logit rows, expected %d\n", n_saved, expect);
+            return 1;
+        }
+        const float* lg = engine.saved_logits();
+        out.write(reinterpret_cast<const char*>(lg),
+                  (std::streamsize)n_saved * V * sizeof(float));
+        if (args.verbose) {
+            const float* last = engine.last_logits();
+            int best = 0;
+            for (int i = 1; i < V; i++) if (last[i] > last[best]) best = i;
+            fprintf(stderr, "[dump-logits] prompt %zu tokens=%zu saved_rows=%d argmax=%d\n",
+                    idx, ids.size(), n_saved, best);
+        }
+    }
+    out.close();
+    fprintf(stderr, "[dump-logits] wrote %u prompts to %s (RLOG v1)\n", n_prompts, args.out_path.c_str());
+    return 0;
+}
+
+int run_bench(const Args& args) {
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+
+    std::vector<int32_t> prefill_lens = parse_int_list(args.prefill_lens_str);
+    if (prefill_lens.empty()) prefill_lens = {512};
+    int32_t V = (int32_t)model.config().vocab_size;
+    std::string err;
+
+    auto make_tokens = [](int n) {
+        std::vector<int32_t> ids(n);
+        uint64_t st = 0x1234567ULL;
+        for (int i = 0; i < n; i++) {
+            st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+            ids[i] = (int32_t)(1000 + ((st >> 33) % 261000));
+        }
+        return ids;
+    };
+
+    double last_prefill_tok_s = 0.0;
+    for (int32_t len : prefill_lens) {
+        if (len <= 0) continue;
+        if (len + args.max_tokens + 8 > args.max_seq_len) {
+            fprintf(stderr, "[bench] skipping prefill len %d (> max_seq_len)\n", len);
+            continue;
+        }
+        engine.reset();
+        std::vector<int32_t> ids = make_tokens(len);
+        double t0 = now_ms();
+        if (!engine.prefill(ids, &err)) {
+            fprintf(stderr, "error during bench prefill len=%d: %s\n", len, err.c_str());
+            return 1;
+        }
+        double dt = now_ms() - t0;
+        double tok_s = dt > 0 ? (double)len / (dt / 1000.0) : 0.0;
+        last_prefill_tok_s = tok_s;
+        uint64_t peak = getPeakWiredGpuMemoryBytes(device);
+        printf("BENCH_JSON {\"kind\":\"prefill\",\"prefill_len\":%d,\"prefill_ms\":%.3f,"
+               "\"prefill_tok_s\":%.3f,\"peak_gpu_bytes\":%llu,\"weight_bytes\":%llu,"
+               "\"kv_cache_bytes\":%llu,\"state_bytes\":%llu}\n",
+               len, dt, tok_s, (unsigned long long)peak, (unsigned long long)model.mapped_bytes(),
+               (unsigned long long)engine.kv_cache_bytes(),
+               (unsigned long long)engine.state_bytes());
+        fflush(stdout);
+    }
+
+    if (args.decode_steps > 0) {
+        int ctx = std::min(args.decode_context, args.max_seq_len - args.decode_steps - args.mtp - 16);
+        if (ctx < 16) ctx = 16;
+        SampleConfig sc;
+        sc.temperature = 0.0f;
+        sc.seed = sc.seed;
+
+        // ---- Raw M=1 decode ----
+        {
+            engine.setMtpEnabled(false);
+            engine.reset();
+            if (!engine.prefill(make_tokens(ctx), &err)) {
+                fprintf(stderr, "error during decode bench prefill: %s\n", err.c_str());
+                return 1;
+            }
+            uint64_t rng = 1;
+            int32_t tok = sample_token(engine.last_logits(), V, sc, rng);
+            double t0 = now_ms();
+            int done = 0;
+            while (done < args.decode_steps) {
+                if (!engine.decode_step(tok, &err)) {
+                    fprintf(stderr, "error during decode bench: %s\n", err.c_str());
+                    return 1;
+                }
+                done++;
+                tok = sample_token(engine.last_logits(), V, sc, rng);
+            }
+            double dt = now_ms() - t0;
+            double tok_s = dt > 0 ? (double)done / (dt / 1000.0) : 0.0;
+            uint64_t peak = getPeakWiredGpuMemoryBytes(device);
+            printf("BENCH_JSON {\"kind\":\"decode\",\"mode\":\"raw\",\"mtp\":0,\"context_len\":%d,"
+                   "\"decode_steps\":%d,\"decode_ms\":%.3f,\"decode_tok_s\":%.3f,"
+                   "\"ms_per_step\":%.3f,\"peak_gpu_bytes\":%llu,\"weight_bytes\":%llu}\n",
+                   ctx, done, dt, tok_s, dt / (double)done,
+                   (unsigned long long)peak, (unsigned long long)model.mapped_bytes());
+            fflush(stdout);
+        }
+
+        // ---- MTP-assisted decode ----
+        if (args.mtp > 0) {
+            engine.setMtpEnabled(true);
+            engine.reset();
+            if (!engine.prefill(make_tokens(ctx), &err)) {
+                fprintf(stderr, "error during MTP bench prefill: %s\n", err.c_str());
+                return 1;
+            }
+            uint64_t rng = 1;
+            int32_t tok = sample_token(engine.last_logits(), V, sc, rng);
+            double t0 = now_ms();
+            int committed = 0, rounds = 0;
+            double tnt = now_ms();
+            (void)tnt;
+            while (committed < args.decode_steps) {
+                std::vector<int32_t> accepted;
+                int ndrafts = 0;
+                if (!engine.decode_mtp_step(tok, args.mtp, sc, accepted, ndrafts, &err)) {
+                    fprintf(stderr, "error during MTP bench: %s\n", err.c_str());
+                    return 1;
+                }
+                rounds++;
+                committed += (int)accepted.size();
+                if (committed >= args.decode_steps) break;
+                tok = sample_token(engine.last_logits(), V, sc, rng);
+            }
+            double dt = now_ms() - t0;
+            double tok_s = dt > 0 ? (double)committed / (dt / 1000.0) : 0.0;
+            double time_per_round = dt / (double)(rounds > 0 ? rounds : 1);
+            uint64_t peak = getPeakWiredGpuMemoryBytes(device);
+            printf("BENCH_JSON {\"kind\":\"decode\",\"mode\":\"mtp\",\"mtp\":%d,\"context_len\":%d,"
+                   "\"decode_steps\":%d,\"committed_tokens\":%d,\"rounds\":%d,\"decode_ms\":%.3f,"
+                   "\"decode_tok_s\":%.3f,\"ms_per_step\":%.3f,"
+                   "\"mean_accepted_tokens_per_step\":%.4f,\"mean_accepted_drafts\":%.4f,"
+                   "\"peak_gpu_bytes\":%llu,\"weight_bytes\":%llu}\n",
+                   args.mtp, ctx, args.decode_steps, committed, rounds, dt, tok_s, time_per_round,
+                   (double)committed / (double)(rounds > 0 ? rounds : 1),
+                   (double)(committed - rounds) / (double)(rounds > 0 ? rounds : 1),
+                   (unsigned long long)peak, (unsigned long long)model.mapped_bytes());
+            fflush(stdout);
+        }
+    }
+    (void)last_prefill_tok_s;
+    return 0;
+}
+
+int run_verify_layers(const Args& args) {
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    std::vector<int32_t> tokens = parse_int_list(args.tokens_str);
+    if (tokens.empty()) tokens = {1, 2, 3, 4};
+    std::string err;
+    if (!engine.verify_layers(tokens, args.verify_dir, &err)) {
+        fprintf(stderr, "error during verify-layers: %s\n", err.c_str());
+        return 1;
+    }
+    fprintf(stderr, "[verify-layers] dumped %zu tokens to %s\n", tokens.size(), args.verify_dir.c_str());
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        g_argv0 = argv[0];
+        Args args;
+        if (!parse_args(argc, argv, args)) {
+            print_usage();
+            return 2;
+        }
+        if (args.help || args.model_path.empty()) {
+            print_usage();
+            return args.help ? 0 : 2;
+        }
+        if (args.dump_logits) args.prefill_logit_rows = 8;
+        if (args.bench) return run_bench(args);
+        if (args.dump_logits) {
+            if (args.prompts_path.empty() || args.out_path.empty()) {
+                fprintf(stderr, "error: --dump-logits requires --prompts and --out\n");
+                return 2;
+            }
+            return run_dump_logits(args);
+        }
+        if (!args.verify_dir.empty()) return run_verify_layers(args);
+        if (!args.prompt.empty()) {
+            if (args.tokenizer_path.empty()) {
+                fprintf(stderr, "error: generation requires --tokenizer\n");
+                return 2;
+            }
+            return run_generate(args);
+        }
+        print_usage();
+        return 2;
+    }
+}
