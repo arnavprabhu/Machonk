@@ -324,6 +324,7 @@ struct Engine::Impl {
     id<MTLBuffer> b_dense_inter = nil;
     id<MTLBuffer> b_shared_inter = nil;
     id<MTLBuffer> b_expert_inter = nil;
+    id<MTLBuffer> b_expert_slot_out = nil;
     id<MTLBuffer> b_router_logits = nil;
     id<MTLBuffer> b_topk_ids = nil;
     id<MTLBuffer> b_topk_weights = nil;
@@ -733,14 +734,22 @@ struct Engine::Impl {
         id<MTLBuffer> wbuf = model->slab_buffer(w.d->slab_id);
         id<MTLComputeCommandEncoder> e = nullptr;
         if (w.dtype == MCHK_F16) {
-            if (M <= 3) {
+            if (M == 1) {
                 set_pipe(ctx, "linear_f16_gemv");
                 e = ctx.compute();
                 set_params(e, p);
                 bind(e, A, a_bytes, 1);
                 bind(e, wbuf, (NSUInteger)w.data_off, 2);
                 bind(e, out, o_bytes, 3);
-                dispatch(e, w.N, 1, 1, 256);
+                dispatch(e, ceil_div(w.N, 4), 1, 1, 128);
+            } else if (M <= 8) {
+                set_pipe(ctx, "linear_f16_gemv_smallm");
+                e = ctx.compute();
+                set_params(e, p);
+                bind(e, A, a_bytes, 1);
+                bind(e, wbuf, (NSUInteger)w.data_off, 2);
+                bind(e, out, o_bytes, 3);
+                dispatch(e, ceil_div(w.N, 4), 1, 1, 128);
             } else {
                 set_pipe(ctx, "linear_f16_gemm");
                 e = ctx.compute();
@@ -748,28 +757,41 @@ struct Engine::Impl {
                 bind(e, A, a_bytes, 1);
                 bind(e, wbuf, (NSUInteger)w.data_off, 2);
                 bind(e, out, o_bytes, 3);
-                dispatch(e, ceil_div(w.N, 64), ceil_div(M, 16), 1, 128);
+                dispatch(e, ceil_div(w.N, 64), ceil_div(M, 64), 1, 128);
             }
             return;
         }
         const char* gemv_name = nullptr;
+        const char* smallm_name = nullptr;
         const char* gemm_name = nullptr;
         if (w.dtype == MCHK_INT8_BLK32) {
             gemv_name = "linear_int8_blk32_gemv";
+            smallm_name = "linear_int8_blk32_gemv_smallm";
             gemm_name = "linear_int8_blk32_gemm_nax";
         } else if (w.dtype == MCHK_MXFP4) {
             gemv_name = "linear_mxfp4_gemv";
+            smallm_name = "linear_mxfp4_gemv_smallm";
             gemm_name = "linear_mxfp4_gemm_nax";
         } else if (w.dtype == MCHK_MXFP3) {
             gemv_name = "linear_mxfp3_gemv";
+            smallm_name = "linear_mxfp3_gemv_smallm";
             gemm_name = "linear_mxfp3_gemm_nax";
         } else {
             fprintf(stderr, "[engine] FATAL: unsupported linear weight dtype %u (%s)\n", w.dtype,
                     w.d->name);
             abort();
         }
-        if (M <= 3) {
+        if (M == 1) {
             set_pipe(ctx, gemv_name);
+            e = ctx.compute();
+            set_params(e, p);
+            bind(e, A, a_bytes, 1);
+            bind(e, wbuf, (NSUInteger)w.data_off, 2);
+            bind(e, wbuf, (NSUInteger)w.scale_off, 3);
+            bind(e, out, o_bytes, 4);
+            dispatch(e, ceil_div(w.N, 32), 1, 1, 256);
+        } else if (M <= 8) {
+            set_pipe(ctx, smallm_name);
             e = ctx.compute();
             set_params(e, p);
             bind(e, A, a_bytes, 1);
@@ -805,7 +827,7 @@ struct Engine::Impl {
         bind(e, wbuf, (NSUInteger)out_weight->data_offset, 2);
         bind(e, wbuf, (NSUInteger)out_weight->scale_offset, 3);
         bind(e, logits, logits_off_rows * V * 4, 4);
-        uint32_t gy = (M <= 4) ? 1 : ceil_div(M, 16);
+        uint32_t gy = ceil_div(M, 8);
         dispatch(e, ceil_div(V, 128), gy, 1, 128);
     }
 
@@ -919,14 +941,9 @@ struct Engine::Impl {
             dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
         }
 
-        enc_layer_norm_f16(ctx, T, D, mc.dsa_index_norm_eps, x_in, dw.qnorm_w, dw.qnorm_b,
-                           b_dsa_ln_x);
-        WRef wq_b = make_wref(dw.wq_b);
-        enc_linear(ctx, b_dsa_ln_x, 0, T, D, wq_b, b_dsa_q_idx, 0, false);
+        // Always populate indexer K cache; only run Q/weights/topk when total_len > topk!
         WRef wk = make_wref(dw.wk);
         enc_linear(ctx, x_in, 0, T, D, wk, b_dsa_k_idx, 0, false);
-        WRef wproj = make_wref(dw.wproj);
-        enc_linear(ctx, x_in, 0, T, D, wproj, b_dsa_w_idx, 0, true);
 
         DsaIndexerParams ip{};
         ip.T = T;
@@ -948,6 +965,12 @@ struct Engine::Impl {
             dispatch(e, T, 1, 1, 128);
         }
         if (use_sparse) {
+            enc_layer_norm_f16(ctx, T, D, mc.dsa_index_norm_eps, x_in, dw.qnorm_w, dw.qnorm_b,
+                               b_dsa_ln_x);
+            WRef wq_b = make_wref(dw.wq_b);
+            enc_linear(ctx, b_dsa_ln_x, 0, T, D, wq_b, b_dsa_q_idx, 0, false);
+            WRef wproj = make_wref(dw.wproj);
+            enc_linear(ctx, x_in, 0, T, D, wproj, b_dsa_w_idx, 0, true);
             set_pipe(ctx, "dsa_indexer_topk");
             id<MTLComputeCommandEncoder> e = ctx.compute();
             set_params(e, ip);
@@ -1077,6 +1100,7 @@ struct Engine::Impl {
         ep.clamp_scale = mc.relu2_clamp_scale;
         ep.w1_lut_scale = mw.w1_blob->lut_scale;
         ep.w2_lut_scale = mw.w2_blob->lut_scale;
+        ep.pad0 = mw.w1_blob->flags;
         std::memcpy(ep.w1_lut, mw.w1_blob->lut, 8);
         std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
         id<MTLBuffer> tbuf = model->slab_buffer(mw.table->slab_id);
@@ -1088,23 +1112,30 @@ struct Engine::Impl {
             bind(e, b_latent, 0, 1);
             bind(e, b_topk_ids, 0, 2);
             bind(e, tbuf, toff, 3);
-            // Expert table offsets are slab-relative (blob_rel + intra-blob offset),
-            // so bind the full slab buffer at offset 0.
             bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
             bind(e, b_expert_inter, 0, 5);
             dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
         }
         {
-            set_pipe(ctx, "moe_experts_w2_reduce");
+            MoeExpertParams ep2 = ep;
+            ep2.pad0 = mw.w2_blob->flags;
+            set_pipe(ctx, "moe_experts_w2_slot");
             id<MTLComputeCommandEncoder> e = ctx.compute();
-            set_params(e, ep);
+            set_params(e, ep2);
             bind(e, b_expert_inter, 0, 1);
             bind(e, b_topk_ids, 0, 2);
             bind(e, b_topk_weights, 0, 3);
             bind(e, tbuf, toff, 4);
             bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
-            bind(e, b_routed_latent, 0, 6);
-            dispatch(e, ceil_div(moe_latent, 32), T, 1, 256);
+            bind(e, b_expert_slot_out, 0, 6);
+            dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
+
+            set_pipe(ctx, "moe_experts_w2_sum");
+            e = ctx.compute();
+            set_params(e, ep2);
+            bind(e, b_expert_slot_out, 0, 1);
+            bind(e, b_routed_latent, 0, 2);
+            dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
         }
         enc_rms_f16(ctx, T, moe_latent, mc.norm_eps, b_routed_latent, 0, mw.expert_norm,
                     b_routed_norm, 0, 0);
@@ -1113,20 +1144,32 @@ struct Engine::Impl {
     }
 
     // -----------------------------------------------------------------------
-    // Target transformer blocks
+    // Target transformer blocks (with cross-block fused wide write+read!)
+    // Leaves final normalized hidden state directly in b_target_hidden!
     // -----------------------------------------------------------------------
     int enc_target_blocks(Ctx& ctx, uint32_t T, int seq_offset, bool verify_mode,
                           const std::unordered_map<int, id<MTLBuffer>>* block_dumps) {
         int cur = 0;
         const uint32_t s3d = S * D;
-        for (int b = 0; b < (int)blocks.size(); b++) {
-            const BlockWeights& bw = blocks[b];
-            bool is_moe = (bw.ffn_type == MCHK_FFN_MOE);
+        const int NB = (int)blocks.size();
+        if (NB == 0) {
+            enc_final_readout(ctx, T, cur);
+            return cur;
+        }
+        // Initial read for block 0
+        {
+            const BlockWeights& b0 = blocks[0];
+            bool is_moe0 = (b0.ffn_type == MCHK_FFN_MOE);
+            enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr, nullptr,
+                          b0.attn_read, b0.attn_norm, b_x_mixer, 0, b0.shortcut_read,
+                          b0.shortcut_norm, b_x_shortcut, 0, false, is_moe0);
+        }
 
-            // Read streams -> x_mixer (+ x_shortcut before write for MoE)
-            enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr,
-                          nullptr, bw.attn_read, bw.attn_norm, b_x_mixer, 0, bw.shortcut_read,
-                          bw.shortcut_norm, b_x_shortcut, 0, false, is_moe);
+        for (int b = 0; b < NB; b++) {
+            const BlockWeights& bw = blocks[b];
+            const bool has_next = (b + 1 < NB);
+            const BlockWeights* nbw = has_next ? &blocks[b + 1] : nullptr;
+            const bool next_is_moe = has_next && (nbw->ffn_type == MCHK_FFN_MOE);
 
             if (bw.mixer_type == MCHK_MIXER_GDP) {
                 int gi = block_to_gdp[b];
@@ -1138,15 +1181,26 @@ struct Engine::Impl {
 
             int nxt = 1 - cur;
             if (bw.ffn_type == MCHK_FFN_NONE) {
-                enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
-                              bw.attn_write, bw.attn_ret, wide_readout, norm_w, b_x_mixer, 0,
-                              nullptr, nullptr, b_x_mixer, 0, true, false);
+                // Fuse mixer write directly with next block's read (or final readout!)
+                if (has_next) {
+                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
+                                  bw.attn_write, bw.attn_ret, nbw->attn_read, nbw->attn_norm,
+                                  b_x_mixer, 0, nbw->shortcut_read, nbw->shortcut_norm,
+                                  b_x_shortcut, 0, true, next_is_moe);
+                } else {
+                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
+                                  bw.attn_write, bw.attn_ret, wide_readout, norm_w,
+                                  b_target_hidden, 0, nullptr, nullptr, b_target_hidden, 0, true,
+                                  false);
+                }
                 cur = nxt;
             } else {
                 enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
                               bw.attn_write, bw.attn_ret, bw.ffn_read, bw.ffn_norm, b_x_ffn, 0,
                               nullptr, nullptr, b_x_ffn, 0, true, false);
                 cur = nxt;
+                id<MTLBuffer> upd1 = nil;
+                id<MTLBuffer> upd2 = nil;
                 if (bw.ffn_type == MCHK_FFN_DENSE) {
                     WRef w1 = make_wref(bw.ffn_w1);
                     enc_linear(ctx, b_x_ffn, 0, T, D, w1, b_dense_inter, 0, false);
@@ -1155,19 +1209,25 @@ struct Engine::Impl {
                     WRef w2 = make_wref(bw.ffn_w2);
                     enc_linear(ctx, b_dense_inter, 0, T, mc.dense_hidden_dim, w2, b_ffn_out, 0,
                                false);
-                    int nn = 1 - cur;
-                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], b_ffn_out, b_zero,
-                                  bw.ffn_write, bw.ffn_ret, wide_readout, norm_w, b_x_mixer, 0,
-                                  nullptr, nullptr, b_x_mixer, 0, true, false);
-                    cur = nn;
+                    upd1 = b_ffn_out;
+                    upd2 = b_zero;
                 } else {
                     enc_moe(ctx, bw.moe, T, b_x_ffn, b_x_shortcut);
-                    int nn = 1 - cur;
-                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], b_shared_out,
-                                  b_routed_out, bw.ffn_write, bw.ffn_ret, wide_readout, norm_w,
-                                  b_x_mixer, 0, nullptr, nullptr, b_x_mixer, 0, true, false);
-                    cur = nn;
+                    upd1 = b_shared_out;
+                    upd2 = b_routed_out;
                 }
+                int nn = 1 - cur;
+                if (has_next) {
+                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], upd1, upd2, bw.ffn_write,
+                                  bw.ffn_ret, nbw->attn_read, nbw->attn_norm, b_x_mixer, 0,
+                                  nbw->shortcut_read, nbw->shortcut_norm, b_x_shortcut, 0, true,
+                                  next_is_moe);
+                } else {
+                    enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], upd1, upd2, bw.ffn_write,
+                                  bw.ffn_ret, wide_readout, norm_w, b_target_hidden, 0, nullptr,
+                                  nullptr, b_target_hidden, 0, true, false);
+                }
+                cur = nn;
             }
             if (block_dumps) {
                 auto it = block_dumps->find(b);
@@ -1188,10 +1248,13 @@ struct Engine::Impl {
     }
 
     void enc_final_readout(Ctx& ctx, uint32_t T, int cur) {
-        // wide_residual_step already computes RMSNorm(read(streams, wide_readout), norm_w).
-        enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr, nullptr,
-                      wide_readout, norm_w, b_target_hidden, 0, nullptr, nullptr, b_target_hidden,
-                      0, false, false);
+        // Cross-block fusion in enc_target_blocks already computed b_target_hidden!
+        // Keep this helper only for NB==0 or explicit profile/fallback calls.
+        if (blocks.empty()) {
+            enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr, nullptr,
+                          wide_readout, norm_w, b_target_hidden, 0, nullptr, nullptr,
+                          b_target_hidden, 0, false, false);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1377,13 +1440,15 @@ struct Engine::Impl {
         static const char* kKernels[] = {
             "wide_residual_init", "wide_residual_step", "rms_norm_f16", "rms_norm_f32",
             "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
-            "quantize_act_int8_blk32", "linear_f16_gemv", "linear_f16_gemm",
-            "linear_int8_blk32_gemv", "linear_int8_blk32_gemm_nax", "linear_mxfp4_gemv",
-            "linear_mxfp4_gemm_nax", "linear_mxfp3_gemv", "linear_mxfp3_gemm_nax",
-            "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu", "gdp_recurrent_update",
-            "gdp_gated_rms_norm", "dsa_kv_write_f16", "dsa_indexer_k_norm_write",
-            "dsa_indexer_topk", "dsa_sparse_mqa_fwd", "moe_router_topk", "moe_experts_w1_act",
-            "moe_experts_w2_reduce"
+            "quantize_act_int8_blk32", "linear_f16_gemv", "linear_f16_gemv_smallm",
+            "linear_f16_gemm", "linear_int8_blk32_gemv", "linear_int8_blk32_gemv_smallm",
+            "linear_int8_blk32_gemm_nax", "linear_mxfp4_gemv", "linear_mxfp4_gemv_smallm",
+            "linear_mxfp4_gemm_nax", "linear_mxfp3_gemv", "linear_mxfp3_gemv_smallm",
+            "linear_mxfp3_gemm_nax", "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
+            "gdp_recurrent_update", "gdp_gated_rms_norm", "dsa_kv_write_f16",
+            "dsa_indexer_k_norm_write", "dsa_indexer_topk", "dsa_sparse_mqa_fwd",
+            "moe_router_topk", "moe_experts_w1_act", "moe_experts_w2_slot",
+            "moe_experts_w2_sum", "moe_experts_w2_reduce"
         };
         for (const char* kn : kKernels) {
             id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:kn]];
@@ -1443,6 +1508,7 @@ struct Engine::Impl {
         alloc(b_dense_inter, "dense_inter", (size_t)C * mc.dense_hidden_dim * half);
         alloc(b_shared_inter, "shared_inter", (size_t)C * moe_inter * half);
         alloc(b_expert_inter, "expert_inter", (size_t)C * moe_K * moe_inter * half);
+        alloc(b_expert_slot_out, "expert_slot_out", (size_t)C * moe_K * moe_latent * f32);
         alloc(b_router_logits, "router_logits", (size_t)C * moe_E * f32);
         alloc(b_topk_ids, "topk_ids", (size_t)C * moe_K * 4);
         alloc(b_topk_weights, "topk_weights", (size_t)C * moe_K * f32);
@@ -1599,7 +1665,20 @@ struct Engine::Impl {
                 enc_mtp_cache_only(ctx, (uint32_t)Tm, s, b_ids_shift, 0, b_target_hidden, 0);
             }
             ctx.end();
-            if (!finish_ctx(ctx, err)) return false;
+            static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
+        if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
 
             seq_len += T;
             if (mtp_enabled) mtp_seq_len = s + Tm;
@@ -1627,7 +1706,20 @@ struct Engine::Impl {
         enc_final_readout(ctx, 1, cur);
         enc_lm_head(ctx, 1, b_target_hidden, 0, b_logits_last, 0);
         ctx.end();
+        static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
         if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
         seq_len += 1;
         saved_rows = 1;
         last_logits_ptr = (const float*)b_logits_last.contents;
@@ -1670,7 +1762,20 @@ struct Engine::Impl {
             id<MTLBuffer> prev = (j == 0) ? b_prev_hidden : b_mtp_out_f16;
             enc_mtp_full(ctx, 1, mtp_seq_len, b_ids, 0, prev, 0, b_mtp_out_f16, 0, b_logits_last);
             ctx.end();
-            if (!finish_ctx(ctx, err)) return false;
+            static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
+        if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
             mtp_seq_len += 1;
             const float* dl = (const float*)b_logits_last.contents;
             uint64_t rng = sc.seed ^ ((uint64_t)seq_len * 0x9E3779B97F4A7C15ULL) ^
@@ -1695,7 +1800,20 @@ struct Engine::Impl {
         enc_final_readout(ctx, (uint32_t)T, cur);
         enc_lm_head(ctx, (uint32_t)T, b_target_hidden, 0, b_logits_verify, 0);
         ctx.end();
+        static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
         if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
 
         // ---- Exact acceptance check ----
         const float* tgt = (const float*)b_logits_verify.contents;
@@ -1862,7 +1980,20 @@ struct Engine::Impl {
                          b_mtp_out_f16, 0, nil);
         }
         ctx.end();
+        static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
         if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
 
         // Convert to FP32 and write .npy files + manifest.json
         auto read_f32 = [&](id<MTLBuffer> buf, NSUInteger offset_elems, size_t count) {
@@ -1962,6 +2093,252 @@ struct Engine::Impl {
         }
         mtp_enabled = saved_mtp_enabled;
         reset_state();
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-component GPU timing profiler
+    // -----------------------------------------------------------------------
+    bool profile_breakdown(std::string* err) {
+        auto gpu_ms = [&](auto&& fn) -> double {
+            Ctx ctx = make_ctx();
+            fn(ctx);
+            ctx.end();
+            [ctx.cb commit];
+            [ctx.cb waitUntilCompleted];
+            if (ctx.cb.status == MTLCommandBufferStatusError) {
+                if (err) *err = "profile GPU error";
+                return -1.0;
+            }
+            return (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+        };
+
+        // Warmup 2 tokens to stabilize clocks & residency
+        reset_state();
+        if (!decode_step(1, err)) return false;
+        if (!decode_step(2, err)) return false;
+
+        for (uint32_t T : {1u, 4u, 512u}) {
+            if (T > C) continue;
+            reset_state();
+            int32_t* idp = (int32_t*)b_ids.contents;
+            for (uint32_t i = 0; i < T; ++i) idp[i] = (int32_t)((i % 1000) + 10);
+
+            double t_embed = 0, t_wide = 0, t_gdp_lin = 0, t_gdp_core = 0;
+            double t_dsa_attn = 0, t_dense_ffn = 0;
+            double t_moe_shared = 0, t_moe_router = 0, t_moe_w1 = 0, t_moe_w2 = 0, t_moe_updown = 0;
+            double t_lm = 0;
+
+            t_embed += gpu_ms([&](Ctx& ctx) {
+                enc_embed(ctx, b_ids, 0, T, b_embed, 0);
+                enc_wide_init(ctx, T, b_embed, b_streams[0]);
+            });
+
+            int cur = 0;
+            for (int b = 0; b < (int)blocks.size(); ++b) {
+                const BlockWeights& bw = blocks[b];
+                bool is_moe = (bw.ffn_type == MCHK_FFN_MOE);
+                t_wide += gpu_ms([&](Ctx& ctx) {
+                    enc_wide_step(ctx, T, b_streams[cur], b_streams[cur], b_zero, b_zero, nullptr,
+                                  nullptr, bw.attn_read, bw.attn_norm, b_x_mixer, 0,
+                                  bw.shortcut_read, bw.shortcut_norm, b_x_shortcut, 0, false, is_moe);
+                });
+                if (bw.mixer_type == MCHK_MIXER_GDP) {
+                    int gi = block_to_gdp[b];
+                    GdpState& st = gdp_states[gi];
+                    id<MTLBuffer> raw_buf = (T <= MVR) ? st.raw_qkv : b_gdp_qkv;
+                    t_gdp_lin += gpu_ms([&](Ctx& ctx) {
+                        WRef wqkv_conv = make_wref_slice(bw.gdp_wqkv_gate, 0, gdp_conv_dim);
+                        enc_linear(ctx, b_x_mixer, 0, T, D, wqkv_conv, raw_buf, 0, false);
+                        WRef wqkv_gate = make_wref_slice(bw.gdp_wqkv_gate, gdp_conv_dim, gdp_gdim);
+                        enc_linear(ctx, b_x_mixer, 0, T, D, wqkv_gate, b_gdp_gate, 0, false);
+                        WRef wdb = make_wref(bw.gdp_w_decay_beta);
+                        enc_linear(ctx, b_x_mixer, 0, T, D, wdb, b_gdp_decay_beta, 0, true);
+                    });
+                    t_gdp_core += gpu_ms([&](Ctx& ctx) {
+                        set_pipe(ctx, "gdp_causal_conv1d_silu");
+                        auto e = ctx.compute();
+                        GdpConvParams cp{T, gdp_conv_dim, gdp_K, 0, 0, 0, 0, 0};
+                        set_params(e, cp);
+                        bind(e, raw_buf, 0, 1); bind_desc(e, bw.gdp_conv, 2);
+                        bind(e, st.conv_state, 0, 3); bind(e, b_gdp_conv, 0, 4);
+                        dispatch(e, ceil_div(gdp_conv_dim, 256), 1, 1, 256);
+
+                        set_pipe(ctx, "gdp_recurrent_update");
+                        e = ctx.compute();
+                        GdpRecurrentParams rp{T, gdp_H, gdp_dk, gdp_dv, gdp_R, 0,
+                                              1.0f / std::sqrt((float)gdp_dk), 1e-6f};
+                        set_params(e, rp);
+                        bind(e, b_gdp_conv, 0, 1); bind(e, b_gdp_decay_beta, 0, 2);
+                        bind_desc(e, bw.gdp_A_log, 3); bind_desc(e, bw.gdp_dt_bias, 4);
+                        bind(e, st.ssm_state, 0, 5); bind(e, b_gdp_y, 0, 6);
+                        bind(e, st.ssm_snap, 0, 7);
+                        dispatch(e, gdp_H, 1, 1, 128);
+
+                        set_pipe(ctx, "gdp_gated_rms_norm");
+                        e = ctx.compute();
+                        RmsNormParams np{T, gdp_gdim, mc.norm_eps, gdp_dv};
+                        set_params(e, np);
+                        bind(e, b_gdp_y, 0, 1); bind(e, b_gdp_gate, 0, 2);
+                        bind_desc(e, bw.gdp_o_norm, 3); bind(e, b_gdp_o_in, 0, 4);
+                        uint32_t gs = 0; set_scalar(e, gs, 5);
+                        dispatch(e, T * (gdp_gdim / gdp_dv), 1, 1, 64);
+                    });
+                    t_gdp_lin += gpu_ms([&](Ctx& ctx) {
+                        WRef wo = make_wref(bw.gdp_wo);
+                        enc_linear(ctx, b_gdp_o_in, 0, T, gdp_gdim, wo, b_mixer_out, 0, false);
+                    });
+                } else {
+                    int di = block_to_dsa[b];
+                    t_dsa_attn += gpu_ms([&](Ctx& ctx) {
+                        enc_dsa(ctx, di, T, 0, b_x_mixer, b_mixer_out);
+                    });
+                }
+
+                int nxt = 1 - cur;
+                if (bw.ffn_type == MCHK_FFN_NONE) {
+                    t_wide += gpu_ms([&](Ctx& ctx) {
+                        enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
+                                      bw.attn_write, bw.attn_ret, wide_readout, norm_w, b_x_mixer, 0,
+                                      nullptr, nullptr, b_x_mixer, 0, true, false);
+                    });
+                    cur = nxt;
+                } else {
+                    t_wide += gpu_ms([&](Ctx& ctx) {
+                        enc_wide_step(ctx, T, b_streams[cur], b_streams[nxt], b_mixer_out, b_zero,
+                                      bw.attn_write, bw.attn_ret, bw.ffn_read, bw.ffn_norm, b_x_ffn, 0,
+                                      nullptr, nullptr, b_x_ffn, 0, true, false);
+                    });
+                    cur = nxt;
+                    if (bw.ffn_type == MCHK_FFN_DENSE) {
+                        t_dense_ffn += gpu_ms([&](Ctx& ctx) {
+                            WRef w1 = make_wref(bw.ffn_w1);
+                            enc_linear(ctx, b_x_ffn, 0, T, D, w1, b_dense_inter, 0, false);
+                            enc_clamped(ctx, (uint64_t)T * mc.dense_hidden_dim, b_dense_inter, 0,
+                                        b_dense_inter, 0, mc.relu2_clamp_scale);
+                            WRef w2 = make_wref(bw.ffn_w2);
+                            enc_linear(ctx, b_dense_inter, 0, T, mc.dense_hidden_dim, w2, b_ffn_out, 0, false);
+                        });
+                        int nn = 1 - cur;
+                        t_wide += gpu_ms([&](Ctx& ctx) {
+                            enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], b_ffn_out, b_zero,
+                                          bw.ffn_write, bw.ffn_ret, wide_readout, norm_w, b_x_mixer, 0,
+                                          nullptr, nullptr, b_x_mixer, 0, true, false);
+                        });
+                        cur = nn;
+                    } else {
+                        const MoeWeights& mw = bw.moe;
+                        t_moe_shared += gpu_ms([&](Ctx& ctx) {
+                            WRef sw1 = make_wref(mw.shared_w1);
+                            enc_linear(ctx, b_x_ffn, 0, T, D, sw1, b_shared_inter, 0, false);
+                            enc_clamped(ctx, (uint64_t)T * moe_inter, b_shared_inter, 0,
+                                        b_shared_inter, 0, mc.relu2_clamp_scale);
+                            WRef sw2 = make_wref(mw.shared_w2);
+                            enc_linear(ctx, b_shared_inter, 0, T, moe_inter, sw2, b_shared_out, 0, false);
+                        });
+                        t_moe_router += gpu_ms([&](Ctx& ctx) {
+                            WRef gate = make_wref(mw.gate);
+                            enc_linear(ctx, b_x_shortcut, 0, T, D, gate, b_router_logits, 0, true);
+                            set_pipe(ctx, "moe_router_topk");
+                            auto e = ctx.compute();
+                            MoeRouterParams rp{T, moe_E, moe_K, mc.moe_routed_scale};
+                            set_params(e, rp);
+                            bind(e, b_router_logits, 0, 1); bind_desc(e, mw.biases, 2);
+                            bind(e, b_topk_ids, 0, 3); bind(e, b_topk_weights, 0, 4);
+                            dispatch(e, T, 1, 1, 256);
+                        });
+                        t_moe_updown += gpu_ms([&](Ctx& ctx) {
+                            WRef down = make_wref(mw.down);
+                            enc_linear(ctx, b_x_shortcut, 0, T, D, down, b_latent, 0, false);
+                        });
+                        MoeExpertParams ep{};
+                        ep.T = T; ep.latent_dim = moe_latent; ep.inter_dim = moe_inter; ep.top_k = moe_K;
+                        ep.clamp_scale = mc.relu2_clamp_scale;
+                        ep.w1_lut_scale = mw.w1_blob->lut_scale; ep.w2_lut_scale = mw.w2_blob->lut_scale;
+                        std::memcpy(ep.w1_lut, mw.w1_blob->lut, 8); std::memcpy(ep.w2_lut, mw.w2_blob->lut, 8);
+                        id<MTLBuffer> tbuf = model->slab_buffer(mw.table->slab_id);
+                        NSUInteger toff = (NSUInteger)mw.table->data_offset;
+                        t_moe_w1 += gpu_ms([&](Ctx& ctx) {
+                            set_pipe(ctx, "moe_experts_w1_act");
+                            auto e = ctx.compute();
+                            set_params(e, ep);
+                            bind(e, b_latent, 0, 1); bind(e, b_topk_ids, 0, 2);
+                            bind(e, tbuf, toff, 3);
+                            bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 4);
+                            bind(e, b_expert_inter, 0, 5);
+                            dispatch(e, ceil_div(moe_inter, 128), T * moe_K, 1, 128);
+                        });
+                        t_moe_w2 += gpu_ms([&](Ctx& ctx) {
+                            MoeExpertParams ep2 = ep;
+                            ep2.pad0 = mw.w2_blob->flags;
+                            set_pipe(ctx, "moe_experts_w2_slot");
+                            auto e = ctx.compute();
+                            set_params(e, ep2);
+                            bind(e, b_expert_inter, 0, 1); bind(e, b_topk_ids, 0, 2);
+                            bind(e, b_topk_weights, 0, 3); bind(e, tbuf, toff, 4);
+                            bind(e, model->slab_buffer(mw.w2_blob->slab_id), 0, 5);
+                            bind(e, b_expert_slot_out, 0, 6);
+                            dispatch(e, ceil_div(moe_latent, 32), T * moe_K, 1, 256);
+
+                            set_pipe(ctx, "moe_experts_w2_sum");
+                            e = ctx.compute();
+                            set_params(e, ep2);
+                            bind(e, b_expert_slot_out, 0, 1);
+                            bind(e, b_routed_latent, 0, 2);
+                            dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                        });
+                        t_moe_updown += gpu_ms([&](Ctx& ctx) {
+                            enc_rms_f16(ctx, T, moe_latent, mc.norm_eps, b_routed_latent, 0,
+                                        mw.expert_norm, b_routed_norm, 0, 0);
+                            WRef up = make_wref(mw.up);
+                            enc_linear(ctx, b_routed_norm, 0, T, moe_latent, up, b_routed_out, 0, false);
+                        });
+                        int nn = 1 - cur;
+                        t_wide += gpu_ms([&](Ctx& ctx) {
+                            enc_wide_step(ctx, T, b_streams[cur], b_streams[nn], b_shared_out,
+                                          b_routed_out, bw.ffn_write, bw.ffn_ret, wide_readout, norm_w,
+                                          b_x_mixer, 0, nullptr, nullptr, b_x_mixer, 0, true, false);
+                        });
+                        cur = nn;
+                    }
+                }
+            }
+            t_wide += gpu_ms([&](Ctx& ctx) { enc_final_readout(ctx, T, cur); });
+            t_lm += gpu_ms([&](Ctx& ctx) {
+                enc_lm_head(ctx, (T == 512) ? 1u : T, b_target_hidden,
+                            (T == 512) ? (NSUInteger)(T - 1) * D : 0, b_logits_verify, 0);
+            });
+            double sum = t_embed + t_wide + t_gdp_lin + t_gdp_core + t_dsa_attn +
+                         t_dense_ffn + t_moe_shared + t_moe_router + t_moe_w1 + t_moe_w2 +
+                         t_moe_updown + t_lm;
+            printf("\n=== GPU Profile T=%u (sum=%.2f ms, %.1f tok/s) ===\n", T, sum,
+                   T / (sum / 1e3));
+            printf("  embed         : %7.2f ms (%5.1f%%)\n", t_embed, 100*t_embed/sum);
+            printf("  wide_residual : %7.2f ms (%5.1f%%)\n", t_wide, 100*t_wide/sum);
+            printf("  gdp_linear    : %7.2f ms (%5.1f%%)\n", t_gdp_lin, 100*t_gdp_lin/sum);
+            printf("  gdp_core      : %7.2f ms (%5.1f%%)\n", t_gdp_core, 100*t_gdp_core/sum);
+            printf("  dsa_total     : %7.2f ms (%5.1f%%)\n", t_dsa_attn, 100*t_dsa_attn/sum);
+            printf("  dense_ffn     : %7.2f ms (%5.1f%%)\n", t_dense_ffn, 100*t_dense_ffn/sum);
+            printf("  moe_shared    : %7.2f ms (%5.1f%%)\n", t_moe_shared, 100*t_moe_shared/sum);
+            printf("  moe_router    : %7.2f ms (%5.1f%%)\n", t_moe_router, 100*t_moe_router/sum);
+            printf("  moe_up_down   : %7.2f ms (%5.1f%%)\n", t_moe_updown, 100*t_moe_updown/sum);
+            printf("  moe_w1_act    : %7.2f ms (%5.1f%%)\n", t_moe_w1, 100*t_moe_w1/sum);
+            printf("  moe_w2_reduce : %7.2f ms (%5.1f%%)\n", t_moe_w2, 100*t_moe_w2/sum);
+            printf("  lm_head       : %7.2f ms (%5.1f%%)\n", t_lm, 100*t_lm/sum);
+        }
+        if (mc.mtp_n_layers > 0) {
+            double t_mtp_layer = gpu_ms([&](Ctx& ctx) {
+                enc_mtp_full(ctx, 1, 0, b_ids, 0, b_target_hidden, 0, b_mtp_out_f16, 0, nil);
+            });
+            double t_mtp_lm = gpu_ms([&](Ctx& ctx) {
+                enc_lm_head(ctx, 1, b_mtp_out_f16, 0, b_logits_last, 0);
+            });
+            printf("\n=== GPU Profile MTP Draft (T=1) ===\n");
+            printf("  mtp_layer     : %7.2f ms\n", t_mtp_layer);
+            printf("  mtp_lm_head   : %7.2f ms\n", t_mtp_lm);
+            printf("  mtp_total     : %7.2f ms\n", t_mtp_layer + t_mtp_lm);
+        }
+        fflush(stdout);
         return true;
     }
 
@@ -2199,7 +2576,20 @@ struct Engine::Impl {
         }
         enc_linear(ctx, merged, 0, M, Dout, make_wref(w_out), out, 0, false);
         ctx.end();
+        static bool trace = (getenv("MACHONK_TRACE") != nullptr);
+        double t0 = 0.0;
+        if (trace) {
+            using namespace std::chrono;
+            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+        }
         if (!finish_ctx(ctx, err)) return false;
+        if (trace) {
+            using namespace std::chrono;
+            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                    seq_len, wall, gpu, wall - gpu);
+        }
 
         out_embeddings.resize((size_t)M * Dout);
         const uint16_t* hp = (const uint16_t*)out.contents;
@@ -2249,6 +2639,11 @@ bool Engine::verify_layers(const std::vector<int32_t>& tokens, const std::string
                            std::string* err) {
     if (!impl_) return false;
     return impl_->verify_layers(tokens, dir, err);
+}
+
+bool Engine::profile_breakdown(std::string* err) {
+    if (!impl_) return false;
+    return impl_->profile_breakdown(err);
 }
 
 bool Engine::encode_image(const float* image_chw, int height, int width,

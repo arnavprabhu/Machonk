@@ -159,12 +159,12 @@ public:
                          std::vector<int32_t>& accepted_tokens,
                          int& accepted_drafts, std::string* err = nullptr);
 
-    // Dump FP32 intermediate tensors (embed, block_0, block_3, block_4,
-    // block_39, final_norm, logits, mtp_out) for comparison against the
-    // Python reference runner. Runs the given token sequence from a reset
-    // state.
+    // Layer-by-layer verification dumps (.npy FP32 matching reference_runner.py)
     bool verify_layers(const std::vector<int32_t>& tokens, const std::string& dir,
                        std::string* err = nullptr);
+
+    // Per-component GPU timing breakdown for T=1, T=4 (MTP verify), T=512 (prefill), and MTP draft.
+    bool profile_breakdown(std::string* err = nullptr);
 
     // Vision encoder entry point: RGB float CHW input in [0,1] (or normalized
     // as provided) -> merged image embeddings [num_image_tokens, 3072] fp32.

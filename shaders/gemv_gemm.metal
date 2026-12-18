@@ -1,31 +1,14 @@
 // ============================================================================
-// Machonk gemv_gemm.metal -- linear layers for every MchkDType weight format.
+// Machonk gemv_gemm.metal -- High-speed Metal 4 linear kernels for all MchkDType.
 //
-// All linear kernels: [[buffer(0)]] = GemmParams p, then
-//   linear_f16_gemv / linear_f16_gemm / linear_f16_gemm_f32:
-//     (1) A  fp16 [M,K] (row-major)
-//     (2) W  fp16 [N,K] (row-major)
-//     (3) out fp16 [M,N] (or fp32 when p.flags & MCHK_GEMM_FLAG_FP32_OUT)
-//   linear_int8_blk32_* / linear_mxfp4_* / linear_mxfp3_*:
-//     (1) A         fp16 [M,K]
-//     (2) W_data    tile-swizzled payload (see format.h)
-//     (3) W_scales  INT8_BLK32: half [N/32,K/32,32];
-//                   MXFP4/MXFP3: uint8_t [N/32,K/32,32]
-//     (4) out       fp16 [M,N] (or fp32 with MCHK_GEMM_FLAG_FP32_OUT)
-//   lm_head_int8_blk32_f32:
-//     (1) A         fp16 or fp32 [M,K] (fp32 if flags & MCHK_GEMM_FLAG_A_FP32)
-//     (2) W_data    INT8_BLK32 int8 [N/32,K/32,32,32]
-//     (3) W_scales  half [N/32,K/32,32]
-//     (4) logits    fp32 [M,N]
-//
-// Grid / threads per kernel are documented in shaders/BINDINGS.md.
+// Dispatch tiers:
+//   - M == 1:    dedicated register-lean SIMT GEMV (zero M>1 branches, 1 acc/row)
+//   - M == 2..8: multi-row SIMT GEMV (*_smallm, reads weights ONCE for M tokens)
+//   - M > 8:     Metal 4 NAX matmul2d (FP16xFP16 for F16; INT8xINT8 for INT8/MXFP4/MXFP3)
 // ============================================================================
 
 #include "machonk_common.h"
 
-// ---------------------------------------------------------------------------
-// Helper: store output scalar honoring FP32_OUT
-// ---------------------------------------------------------------------------
 static inline void store_out(device void* out, uint64_t idx, float v, uint32_t flags) {
     if (flags & MCHK_GEMM_FLAG_FP32_OUT) {
         reinterpret_cast<device float*>(out)[idx] = v;
@@ -34,83 +17,81 @@ static inline void store_out(device void* out, uint64_t idx, float v, uint32_t f
     }
 }
 
-// ---------------------------------------------------------------------------
-// F16 GEMM (M > 1; tiled 16x64, 128 threads, fp32 accumulation)
-// ---------------------------------------------------------------------------
-static inline void linear_f16_gemm_impl(constant GemmParams& p,
-                                        device const half* A,
-                                        device const half* W,
-                                        device void* out,
-                                        bool force_f32,
-                                        uint tgx, uint tgy, uint tid,
-                                        threadgroup float* smA,
-                                        threadgroup float* smW) {
+// ============================================================================
+// 1. F16 Linear: NAX FP16xFP16 GEMM (M > 8) + Warp-per-Row GEMV (M = 1..8)
+// ============================================================================
+
+// NAX FP16xFP16 -> FP32 GEMM (64x64 output tile, 4 SIMD-groups = 128 threads)
+// Grid: (ceil(N/64), ceil(M/64), 1), threads = 128
+static inline void linear_f16_gemm_nax_impl(constant GemmParams& p,
+                                            device const half* A,
+                                            device const half* W,
+                                            device void* out,
+                                            bool force_f32,
+                                            uint2 tgid,
+                                            uint tid,
+                                            threadgroup half* smA,
+                                            threadgroup half* smB) {
+    constexpr auto desc = matmul2d_descriptor(64, 64, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>
+        tA(smA, extents<int32_t, 32, 64>());
+    tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>
+        tB(smB, extents<int32_t, 32, 64>());
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
     uint M = p.M, N = p.N, K = p.K;
-    uint m0 = tgy * 16u;
-    uint n0 = tgx * 64u;
-
-    // 128 threads -> 8 m-groups (2 rows each) x 16 n-groups (4 cols each)
-    uint tm = tid >> 4u;        // 0..7
-    uint tn = tid & 15u;        // 0..15
-    uint ml_base = tm * 2u;
-    uint nl_base = tn * 4u;
-
-    float acc[2][4];
-    for (uint i = 0u; i < 2u; ++i)
-        for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0f;
-
+    uint m0 = tgid.y * 64u;
+    uint n0 = tgid.x * 64u;
     uint Ktiles = (K + 31u) / 32u;
+
+    // 128 threads cooperatively load 64x32 half4s (= 512 half4s -> 4 half4s/thread)
     for (uint kt = 0u; kt < Ktiles; ++kt) {
         uint k0 = kt * 32u;
-        // Load A tile [16, 32] as fp32
-        for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
-            uint lm = idx >> 5u;
-            uint lk = idx & 31u;
-            uint gm = m0 + lm;
-            uint gk = k0 + lk;
-            float v = 0.0f;
-            if (gm < M && gk < K) v = float(A[uint64_t(gm) * K + gk]);
-            smA[idx] = v;
-        }
-        // Load W tile [64, 32] as fp32
-        for (uint idx = tid; idx < 64u * 32u; idx += 128u) {
-            uint ln = idx >> 5u;
-            uint lk = idx & 31u;
-            uint gn = n0 + ln;
-            uint gk = k0 + lk;
-            float v = 0.0f;
-            if (gn < N && gk < K) v = float(W[uint64_t(gn) * K + gk]);
-            smW[idx] = v;
+        bool full_k = (k0 + 32u <= K);
+        #pragma clang loop unroll(full)
+        for (uint step = 0u; step < 4u; ++step) {
+            uint vec_idx = tid + step * 128u; // 0..511
+            uint row = vec_idx >> 3u;         // 0..63
+            uint col = (vec_idx & 7u) * 4u;   // 0,4,8..28
+            uint gm = m0 + row;
+            uint gn = n0 + row;
+            half4 av = half4(0.0h);
+            half4 bv = half4(0.0h);
+            if (full_k) {
+                if (gm < M) av = *reinterpret_cast<device const half4*>(A + uint64_t(gm) * K + k0 + col);
+                if (gn < N) bv = *reinterpret_cast<device const half4*>(W + uint64_t(gn) * K + k0 + col);
+            } else {
+                for (uint c = 0u; c < 4u; ++c) {
+                    if (k0 + col + c < K) {
+                        if (gm < M) av[c] = A[uint64_t(gm) * K + k0 + col + c];
+                        if (gn < N) bv[c] = W[uint64_t(gn) * K + k0 + col + c];
+                    }
+                }
+            }
+            *reinterpret_cast<threadgroup half4*>(smA + row * 32u + col) = av;
+            *reinterpret_cast<threadgroup half4*>(smB + row * 32u + col) = bv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint kk = 0u; kk < 32u; ++kk) {
-            float a0 = smA[(ml_base + 0u) * 32u + kk];
-            float a1 = smA[(ml_base + 1u) * 32u + kk];
-            float w0 = smW[(nl_base + 0u) * 32u + kk];
-            float w1 = smW[(nl_base + 1u) * 32u + kk];
-            float w2 = smW[(nl_base + 2u) * 32u + kk];
-            float w3 = smW[(nl_base + 3u) * 32u + kk];
-            acc[0][0] = fma(a0, w0, acc[0][0]);
-            acc[0][1] = fma(a0, w1, acc[0][1]);
-            acc[0][2] = fma(a0, w2, acc[0][2]);
-            acc[0][3] = fma(a0, w3, acc[0][3]);
-            acc[1][0] = fma(a1, w0, acc[1][0]);
-            acc[1][1] = fma(a1, w1, acc[1][1]);
-            acc[1][2] = fma(a1, w2, acc[1][2]);
-            acc[1][3] = fma(a1, w3, acc[1][3]);
-        }
+        op.run(tA, tB, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     uint32_t flags = p.flags | (force_f32 ? MCHK_GEMM_FLAG_FP32_OUT : 0u);
-    for (uint i = 0u; i < 2u; ++i) {
-        uint gm = m0 + ml_base + i;
-        if (gm >= M) continue;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint gn = n0 + nl_base + j;
-            if (gn >= N) continue;
-            store_out(out, uint64_t(gm) * N + gn, acc[i][j], flags);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            uint gn = n0 + uint(idx[0]);
+            uint gm = m0 + uint(idx[1]);
+            if (gm < M && gn < N) {
+                store_out(out, uint64_t(gm) * N + gn, cT[i], flags);
+            }
         }
     }
 }
@@ -121,101 +102,117 @@ kernel void linear_f16_gemm(constant GemmParams& p [[buffer(0)]],
                             device void* out [[buffer(3)]],
                             uint2 tgid [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smA[16 * 32];
-    threadgroup float smW[64 * 32];
-    linear_f16_gemm_impl(p, A, W, out, false, tgid.x, tgid.y, tid, smA, smW);
+    threadgroup half smA[64 * 32];
+    threadgroup half smB[64 * 32];
+    linear_f16_gemm_nax_impl(p, A, W, out, false, tgid, tid, smA, smB);
 }
 
-// Convenience alias: identical to linear_f16_gemm with fp32 output forced.
 kernel void linear_f16_gemm_f32(constant GemmParams& p [[buffer(0)]],
                                 device const half* A [[buffer(1)]],
                                 device const half* W [[buffer(2)]],
                                 device float* out [[buffer(3)]],
                                 uint2 tgid [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smA[16 * 32];
-    threadgroup float smW[64 * 32];
-    linear_f16_gemm_impl(p, A, W, (device void*)out, true, tgid.x, tgid.y, tid, smA, smW);
+    threadgroup half smA[64 * 32];
+    threadgroup half smB[64 * 32];
+    linear_f16_gemm_nax_impl(p, A, W, (device void*)out, true, tgid, tid, smA, smB);
 }
 
-// ---------------------------------------------------------------------------
-// F16 GEMV (M = 1..3): one threadgroup of 256 threads per output row
-// ---------------------------------------------------------------------------
+// Fast Warp-per-Row F16 GEMV (M = 1): 4 warps = 4 output rows per TG, 128 threads, ZERO barriers!
+// Grid: (ceil(N/4), 1, 1), threads = 128
 kernel void linear_f16_gemv(constant GemmParams& p [[buffer(0)]],
                             device const half* A [[buffer(1)]],
                             device const half* W [[buffer(2)]],
                             device void* out [[buffer(3)]],
-                            uint n [[threadgroup_position_in_grid]],
+                            uint tgid [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
-    uint M = p.M, N = p.N, K = p.K;
+    uint N = p.N, K = p.K;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n = tgid * 4u + warp;
     if (n >= N) return;
-    threadgroup float sm_red[8 * 3];
 
     uint64_t wrow = uint64_t(n) * uint64_t(K);
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-
-    if ((K & 3u) == 0u) {
-        for (uint k = tid * 4u; k < K; k += 1024u) {
-            half4 wv = *reinterpret_cast<device const half4*>(W + wrow + k);
+    float acc = 0.0f;
+    if ((K & 7u) == 0u) {
+        for (uint k = lane * 8u; k < K; k += 256u) {
+            half4 w0 = *reinterpret_cast<device const half4*>(W + wrow + k);
+            half4 w1 = *reinterpret_cast<device const half4*>(W + wrow + k + 4u);
             half4 a0 = *reinterpret_cast<device const half4*>(A + k);
-            float w0 = float(wv.x), w1 = float(wv.y), w2 = float(wv.z), w3 = float(wv.w);
-            acc0 = fma(w0, float(a0.x), acc0);
-            acc0 = fma(w1, float(a0.y), acc0);
-            acc0 = fma(w2, float(a0.z), acc0);
-            acc0 = fma(w3, float(a0.w), acc0);
-            if (M > 1u) {
-                half4 a1 = *reinterpret_cast<device const half4*>(A + uint64_t(K) + k);
-                acc1 = fma(w0, float(a1.x), acc1);
-                acc1 = fma(w1, float(a1.y), acc1);
-                acc1 = fma(w2, float(a1.z), acc1);
-                acc1 = fma(w3, float(a1.w), acc1);
-            }
-            if (M > 2u) {
-                half4 a2 = *reinterpret_cast<device const half4*>(A + uint64_t(2u * K) + k);
-                acc2 = fma(w0, float(a2.x), acc2);
-                acc2 = fma(w1, float(a2.y), acc2);
-                acc2 = fma(w2, float(a2.z), acc2);
-                acc2 = fma(w3, float(a2.w), acc2);
-            }
+            half4 a1 = *reinterpret_cast<device const half4*>(A + k + 4u);
+            acc = fma(float(w0.x), float(a0.x), acc);
+            acc = fma(float(w0.y), float(a0.y), acc);
+            acc = fma(float(w0.z), float(a0.z), acc);
+            acc = fma(float(w0.w), float(a0.w), acc);
+            acc = fma(float(w1.x), float(a1.x), acc);
+            acc = fma(float(w1.y), float(a1.y), acc);
+            acc = fma(float(w1.z), float(a1.z), acc);
+            acc = fma(float(w1.w), float(a1.w), acc);
         }
     } else {
-        for (uint k = tid; k < K; k += 256u) {
-            float w = float(W[wrow + k]);
-            acc0 = fma(w, float(A[k]), acc0);
-            if (M > 1u) acc1 = fma(w, float(A[uint64_t(K) + k]), acc1);
-            if (M > 2u) acc2 = fma(w, float(A[uint64_t(2u * K) + k]), acc2);
+        for (uint k = lane; k < K; k += 32u) {
+            acc = fma(float(W[wrow + k]), float(A[k]), acc);
         }
     }
-
-    uint lane = tid & 31u;
-    uint warp = tid >> 5u;
-    float s0 = simd_sum(acc0);
-    float s1 = simd_sum(acc1);
-    float s2 = simd_sum(acc2);
+    float total = simd_sum(acc);
     if (lane == 0u) {
-        sm_red[warp * 3u + 0u] = s0;
-        sm_red[warp * 3u + 1u] = s1;
-        sm_red[warp * 3u + 2u] = s2;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-        for (uint w = 0u; w < 8u; ++w) {
-            t0 += sm_red[w * 3u + 0u];
-            t1 += sm_red[w * 3u + 1u];
-            t2 += sm_red[w * 3u + 2u];
-        }
-        store_out(out, uint64_t(0u) * N + n, t0, p.flags);
-        if (M > 1u) store_out(out, uint64_t(1u) * N + n, t1, p.flags);
-        if (M > 2u) store_out(out, uint64_t(2u) * N + n, t2, p.flags);
+        store_out(out, uint64_t(n), total, p.flags);
     }
 }
 
-// ---------------------------------------------------------------------------
-// INT8_BLK32 GEMV (M = 1..3)
+// Fast Warp-per-Row F16 Small-M GEMV (M = 2..8): 4 warps = 4 output rows per TG, 128 threads!
+// Reads W once for all M rows! Grid: (ceil(N/4), 1, 1), threads = 128
+kernel void linear_f16_gemv_smallm(constant GemmParams& p [[buffer(0)]],
+                                   device const half* A [[buffer(1)]],
+                                   device const half* W [[buffer(2)]],
+                                   device void* out [[buffer(3)]],
+                                   uint tgid [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint M = p.M, N = p.N, K = p.K;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint n = tgid * 4u + warp;
+    if (n >= N) return;
+
+    uint64_t wrow = uint64_t(n) * uint64_t(K);
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+
+    if ((K & 3u) == 0u) {
+        for (uint k = lane * 4u; k < K; k += 128u) {
+            half4 wv = *reinterpret_cast<device const half4*>(W + wrow + k);
+            float w0 = float(wv.x), w1 = float(wv.y), w2 = float(wv.z), w3 = float(wv.w);
+            for (uint m = 0u; m < M; ++m) {
+                half4 av = *reinterpret_cast<device const half4*>(A + uint64_t(m) * K + k);
+                acc[m] = fma(w0, float(av.x), acc[m]);
+                acc[m] = fma(w1, float(av.y), acc[m]);
+                acc[m] = fma(w2, float(av.z), acc[m]);
+                acc[m] = fma(w3, float(av.w), acc[m]);
+            }
+        }
+    } else {
+        for (uint k = lane; k < K; k += 32u) {
+            float w = float(W[wrow + k]);
+            for (uint m = 0u; m < M; ++m) {
+                acc[m] = fma(w, float(A[uint64_t(m) * K + k]), acc[m]);
+            }
+        }
+    }
+    for (uint m = 0u; m < M; ++m) {
+        float total = simd_sum(acc[m]);
+        if (lane == 0u) {
+            store_out(out, uint64_t(m) * N + n, total, p.flags);
+        }
+    }
+}
+
+// ============================================================================
+// 2. INT8_BLK32 GEMV (M = 1 dedicated & M = 2..8 small-M)
 // Layout: data [N/32, K/32, 32, 32] int8; scales [N/32, K/32, 32] half
-// Grid: ceil(N/32) threadgroups, 256 threads (8 warps split K, 32 lanes = 32 rows)
-// ---------------------------------------------------------------------------
+// Grid: (ceil(N/32), 1, 1), threads = 256 (8 warps split K, 32 lanes = 32 rows)
+// Register-lean: unpacks 4 int8 weights at a time directly into FMA (zero w[32] spill!)
+// ============================================================================
 kernel void linear_int8_blk32_gemv(constant GemmParams& p [[buffer(0)]],
                                    device const half* A [[buffer(1)]],
                                    device const int8_t* W_data [[buffer(2)]],
@@ -223,103 +220,135 @@ kernel void linear_int8_blk32_gemv(constant GemmParams& p [[buffer(0)]],
                                    device void* out [[buffer(4)]],
                                    uint n_tile [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
-    uint M = p.M, N = p.N, K = p.K;
+    uint N = p.N, K = p.K;
     uint Ktiles = (K + 31u) / 32u;
-    threadgroup float sm_part[3 * 8 * 32];
+    threadgroup float sm_part[8 * 32];
 
     uint lane = tid & 31u;
-    uint warp = tid >> 5u; // 0..7
+    uint warp = tid >> 5u;
     uint n = n_tile * 32u + lane;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    float acc = 0.0f;
 
     if (n < N) {
         for (uint kt = warp; kt < Ktiles; kt += 8u) {
             uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-            uint64_t byte_off = tile_idx * 1024ull + uint64_t(lane) * 32ull;
-            device const uint8_t* ptr = reinterpret_cast<device const uint8_t*>(W_data) + byte_off;
-            uint4 v0 = *reinterpret_cast<device const uint4*>(ptr);
-            uint4 v1 = *reinterpret_cast<device const uint4*>(ptr + 16);
-            uint words[8];
-            words[0] = v0.x; words[1] = v0.y; words[2] = v0.z; words[3] = v0.w;
-            words[4] = v1.x; words[5] = v1.y; words[6] = v1.z; words[7] = v1.w;
-            float w[32];
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 8u; ++j) {
-                uint wd = words[j];
-                #pragma clang loop unroll(full)
-                for (uint b = 0u; b < 4u; ++b) {
-                    int qi = int(int8_t((wd >> (b * 8u)) & 0xFFu));
-                    w[j * 4u + b] = float(qi);
-                }
-            }
-
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+            device const uint4* wp = reinterpret_cast<device const uint4*>(
+                reinterpret_cast<device const uint8_t*>(W_data) + tile_idx * 1024ull + uint64_t(lane) * 32ull);
+            uint4 v0 = wp[0];
+            uint4 v1 = wp[1];
             uint k0 = kt * 32u;
+            float d = 0.0f;
             if (k0 + 32u <= K) {
+                device const half4* ap = reinterpret_cast<device const half4*>(A + k0);
+                uint ws[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
                 #pragma clang loop unroll(full)
-                for (uint q = 0u; q < 8u; ++q) {
-                    half4 a0 = *reinterpret_cast<device const half4*>(A + k0 + q * 4u);
-                    uint kk = q * 4u;
-                    d0 = fma(w[kk + 0u], float(a0.x), d0);
-                    d0 = fma(w[kk + 1u], float(a0.y), d0);
-                    d0 = fma(w[kk + 2u], float(a0.z), d0);
-                    d0 = fma(w[kk + 3u], float(a0.w), d0);
-                    if (M > 1u) {
-                        half4 a1 = *reinterpret_cast<device const half4*>(A + uint64_t(K) + k0 + q * 4u);
-                        d1 = fma(w[kk + 0u], float(a1.x), d1);
-                        d1 = fma(w[kk + 1u], float(a1.y), d1);
-                        d1 = fma(w[kk + 2u], float(a1.z), d1);
-                        d1 = fma(w[kk + 3u], float(a1.w), d1);
-                    }
-                    if (M > 2u) {
-                        half4 a2 = *reinterpret_cast<device const half4*>(A + uint64_t(2u * K) + k0 + q * 4u);
-                        d2 = fma(w[kk + 0u], float(a2.x), d2);
-                        d2 = fma(w[kk + 1u], float(a2.y), d2);
-                        d2 = fma(w[kk + 2u], float(a2.z), d2);
-                        d2 = fma(w[kk + 3u], float(a2.w), d2);
-                    }
+                for (uint j = 0u; j < 8u; ++j) {
+                    half4 a = ap[j];
+                    char4 q = as_type<char4>(ws[j]);
+                    d = fma(float(q.x), float(a.x), d);
+                    d = fma(float(q.y), float(a.y), d);
+                    d = fma(float(q.z), float(a.z), d);
+                    d = fma(float(q.w), float(a.w), d);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint kk = 0u; kk < 32u; ++kk) {
-                    uint gk = k0 + kk;
-                    if (gk < K) {
-                        float a0 = float(A[gk]);
-                        d0 = fma(w[kk], a0, d0);
-                        if (M > 1u) d1 = fma(w[kk], float(A[uint64_t(K) + gk]), d1);
-                        if (M > 2u) d2 = fma(w[kk], float(A[uint64_t(2u * K) + gk]), d2);
-                    }
+                uint ws[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                for (uint j = 0u; j < 8u; ++j) {
+                    char4 q = as_type<char4>(ws[j]);
+                    uint base = k0 + j * 4u;
+                    if (base + 0u < K) d = fma(float(q.x), float(A[base + 0u]), d);
+                    if (base + 1u < K) d = fma(float(q.y), float(A[base + 1u]), d);
+                    if (base + 2u < K) d = fma(float(q.z), float(A[base + 2u]), d);
+                    if (base + 3u < K) d = fma(float(q.w), float(A[base + 3u]), d);
                 }
             }
             float sc = float(W_scales[tile_idx * 32ull + uint64_t(lane)]);
-            acc0 = fma(d0, sc, acc0);
-            if (M > 1u) acc1 = fma(d1, sc, acc1);
-            if (M > 2u) acc2 = fma(d2, sc, acc2);
+            acc = fma(d, sc, acc);
         }
     }
-
-    sm_part[(0u * 8u + warp) * 32u + lane] = acc0;
-    sm_part[(1u * 8u + warp) * 32u + lane] = acc1;
-    sm_part[(2u * 8u + warp) * 32u + lane] = acc2;
+    sm_part[warp * 32u + lane] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (warp == 0u && n < N) {
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-        for (uint w = 0u; w < 8u; ++w) {
-            t0 += sm_part[(0u * 8u + w) * 32u + lane];
-            t1 += sm_part[(1u * 8u + w) * 32u + lane];
-            t2 += sm_part[(2u * 8u + w) * 32u + lane];
-        }
-        store_out(out, uint64_t(0u) * N + n, t0, p.flags);
-        if (M > 1u) store_out(out, uint64_t(1u) * N + n, t1, p.flags);
-        if (M > 2u) store_out(out, uint64_t(2u) * N + n, t2, p.flags);
+        float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+        store_out(out, uint64_t(n), t, p.flags);
     }
 }
 
-// ---------------------------------------------------------------------------
-// MXFP4 GEMV (M = 1..3)
-// Grid: ceil(N/32) threadgroups, 256 threads (8 warps split K)
-// ---------------------------------------------------------------------------
+kernel void linear_int8_blk32_gemv_smallm(constant GemmParams& p [[buffer(0)]],
+                                          device const half* A [[buffer(1)]],
+                                          device const int8_t* W_data [[buffer(2)]],
+                                          device const half* W_scales [[buffer(3)]],
+                                          device void* out [[buffer(4)]],
+                                          uint n_tile [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    uint M = p.M, N = p.N, K = p.K;
+    uint Ktiles = (K + 31u) / 32u;
+    threadgroup float sm_part[8 * 32];
+
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint n = n_tile * 32u + lane;
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+
+    if (n < N) {
+        for (uint kt = warp; kt < Ktiles; kt += 8u) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            device const uint4* wp = reinterpret_cast<device const uint4*>(
+                reinterpret_cast<device const uint8_t*>(W_data) + tile_idx * 1024ull + uint64_t(lane) * 32ull);
+            uint4 v0 = wp[0];
+            uint4 v1 = wp[1];
+            uint ws[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            float sc = float(W_scales[tile_idx * 32ull + uint64_t(lane)]);
+            uint k0 = kt * 32u;
+            if (k0 + 32u <= K) {
+                for (uint m = 0u; m < M; ++m) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(A + uint64_t(m) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint j = 0u; j < 8u; ++j) {
+                        half4 a = ap[j];
+                        char4 q = as_type<char4>(ws[j]);
+                        d = fma(float(q.x), float(a.x), d);
+                        d = fma(float(q.y), float(a.y), d);
+                        d = fma(float(q.z), float(a.z), d);
+                        d = fma(float(q.w), float(a.w), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            } else {
+                for (uint m = 0u; m < M; ++m) {
+                    float d = 0.0f;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        char4 q = as_type<char4>(ws[j]);
+                        uint base = k0 + j * 4u;
+                        if (base + 0u < K) d = fma(float(q.x), float(A[uint64_t(m)*K + base + 0u]), d);
+                        if (base + 1u < K) d = fma(float(q.y), float(A[uint64_t(m)*K + base + 1u]), d);
+                        if (base + 2u < K) d = fma(float(q.z), float(A[uint64_t(m)*K + base + 2u]), d);
+                        if (base + 3u < K) d = fma(float(q.w), float(A[uint64_t(m)*K + base + 3u]), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            }
+        }
+    }
+    for (uint m = 0u; m < M; ++m) {
+        sm_part[warp * 32u + lane] = acc[m];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u && n < N) {
+            float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                    + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+            store_out(out, uint64_t(m) * N + n, t, p.flags);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// 3. MXFP4 GEMV (M = 1 dedicated & M = 2..8 small-M)
+// Zero float w[32] register spill: decodes 8 nibbles (1 uint) per inner step!
+// ============================================================================
 kernel void linear_mxfp4_gemv(constant GemmParams& p [[buffer(0)]],
                               device const half* A [[buffer(1)]],
                               device const uint8_t* W_data [[buffer(2)]],
@@ -327,97 +356,135 @@ kernel void linear_mxfp4_gemv(constant GemmParams& p [[buffer(0)]],
                               device void* out [[buffer(4)]],
                               uint n_tile [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-    uint M = p.M, N = p.N, K = p.K;
+    uint N = p.N, K = p.K;
     uint Ktiles = (K + 31u) / 32u;
-    threadgroup float sm_part[3 * 8 * 32];
+    threadgroup float sm_part[8 * 32];
 
     uint lane = tid & 31u;
     uint warp = tid >> 5u;
     uint n = n_tile * 32u + lane;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    float acc = 0.0f;
 
     if (n < N) {
         for (uint kt = warp; kt < Ktiles; kt += 8u) {
             uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-            device const uint8_t* ptr = W_data + tile_idx * 512ull + uint64_t(lane) * 16ull;
-            uint4 wv = *reinterpret_cast<device const uint4*>(ptr);
-            uint words[4];
-            words[0] = wv.x; words[1] = wv.y; words[2] = wv.z; words[3] = wv.w;
-            float w[32];
-            #pragma clang loop unroll(full)
-            for (uint b = 0u; b < 16u; ++b) {
-                uint byte = (words[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
-                uint nib_lo = byte & 15u;
-                uint nib_hi = byte >> 4u;
-                w[2u * b + 0u] = float(MCHK_E2M1_X2_I8[nib_lo]);
-                w[2u * b + 1u] = float(MCHK_E2M1_X2_I8[nib_hi]);
-            }
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+            uint4 wv = *reinterpret_cast<device const uint4*>(
+                W_data + tile_idx * 512ull + uint64_t(lane) * 16ull);
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
             uint k0 = kt * 32u;
+            float d = 0.0f;
             if (k0 + 32u <= K) {
+                device const half4* ap = reinterpret_cast<device const half4*>(A + k0);
                 #pragma clang loop unroll(full)
-                for (uint q = 0u; q < 8u; ++q) {
-                    half4 a0 = *reinterpret_cast<device const half4*>(A + k0 + q * 4u);
-                    uint kk = q * 4u;
-                    d0 = fma(w[kk + 0u], float(a0.x), d0);
-                    d0 = fma(w[kk + 1u], float(a0.y), d0);
-                    d0 = fma(w[kk + 2u], float(a0.z), d0);
-                    d0 = fma(w[kk + 3u], float(a0.w), d0);
-                    if (M > 1u) {
-                        half4 a1 = *reinterpret_cast<device const half4*>(A + uint64_t(K) + k0 + q * 4u);
-                        d1 = fma(w[kk + 0u], float(a1.x), d1);
-                        d1 = fma(w[kk + 1u], float(a1.y), d1);
-                        d1 = fma(w[kk + 2u], float(a1.z), d1);
-                        d1 = fma(w[kk + 3u], float(a1.w), d1);
-                    }
-                    if (M > 2u) {
-                        half4 a2 = *reinterpret_cast<device const half4*>(A + uint64_t(2u * K) + k0 + q * 4u);
-                        d2 = fma(w[kk + 0u], float(a2.x), d2);
-                        d2 = fma(w[kk + 1u], float(a2.y), d2);
-                        d2 = fma(w[kk + 2u], float(a2.z), d2);
-                        d2 = fma(w[kk + 3u], float(a2.w), d2);
-                    }
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    uint wd = words[wi];
+                    half4 a0 = ap[2u * wi + 0u];
+                    half4 a1 = ap[2u * wi + 1u];
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u]), float(a0.x), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >>  4u) & 15u]), float(a0.y), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >>  8u) & 15u]), float(a0.z), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]), float(a0.w), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u]), float(a1.x), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >> 20u) & 15u]), float(a1.y), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >> 24u) & 15u]), float(a1.z), d);
+                    d = fma(float(MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]), float(a1.w), d);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint kk = 0u; kk < 32u; ++kk) {
-                    uint gk = k0 + kk;
-                    if (gk < K) {
-                        float a0 = float(A[gk]);
-                        d0 = fma(w[kk], a0, d0);
-                        if (M > 1u) d1 = fma(w[kk], float(A[uint64_t(K) + gk]), d1);
-                        if (M > 2u) d2 = fma(w[kk], float(A[uint64_t(2u * K) + gk]), d2);
-                    }
+                for (uint b = 0u; b < 16u; ++b) {
+                    uint byte = (words[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+                    uint g0 = k0 + 2u * b;
+                    if (g0 < K) d = fma(float(MCHK_E2M1_X2_I8[byte & 15u]), float(A[g0]), d);
+                    if (g0 + 1u < K) d = fma(float(MCHK_E2M1_X2_I8[byte >> 4u]), float(A[g0 + 1u]), d);
                 }
             }
             float sc = 0.5f * mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
-            acc0 = fma(d0, sc, acc0);
-            if (M > 1u) acc1 = fma(d1, sc, acc1);
-            if (M > 2u) acc2 = fma(d2, sc, acc2);
+            acc = fma(d, sc, acc);
         }
     }
-
-    sm_part[(0u * 8u + warp) * 32u + lane] = acc0;
-    sm_part[(1u * 8u + warp) * 32u + lane] = acc1;
-    sm_part[(2u * 8u + warp) * 32u + lane] = acc2;
+    sm_part[warp * 32u + lane] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (warp == 0u && n < N) {
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-        for (uint w = 0u; w < 8u; ++w) {
-            t0 += sm_part[(0u * 8u + w) * 32u + lane];
-            t1 += sm_part[(1u * 8u + w) * 32u + lane];
-            t2 += sm_part[(2u * 8u + w) * 32u + lane];
-        }
-        store_out(out, uint64_t(0u) * N + n, t0, p.flags);
-        if (M > 1u) store_out(out, uint64_t(1u) * N + n, t1, p.flags);
-        if (M > 2u) store_out(out, uint64_t(2u) * N + n, t2, p.flags);
+        float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+        store_out(out, uint64_t(n), t, p.flags);
     }
 }
 
-// ---------------------------------------------------------------------------
-// MXFP3 (bit-sliced) GEMV (M = 1..3)
-// Layout tile: lo uint32[64] (256 B), hi uint32[32] (128 B) = 384 B / tile.
-// ---------------------------------------------------------------------------
+kernel void linear_mxfp4_gemv_smallm(constant GemmParams& p [[buffer(0)]],
+                                     device const half* A [[buffer(1)]],
+                                     device const uint8_t* W_data [[buffer(2)]],
+                                     device const uint8_t* W_scales [[buffer(3)]],
+                                     device void* out [[buffer(4)]],
+                                     uint n_tile [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    uint M = p.M, N = p.N, K = p.K;
+    uint Ktiles = (K + 31u) / 32u;
+    threadgroup float sm_part[8 * 32];
+
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint n = n_tile * 32u + lane;
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+
+    if (n < N) {
+        for (uint kt = warp; kt < Ktiles; kt += 8u) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            uint4 wv = *reinterpret_cast<device const uint4*>(
+                W_data + tile_idx * 512ull + uint64_t(lane) * 16ull);
+            uint words[4] = {wv.x, wv.y, wv.z, wv.w};
+            float sc = 0.5f * mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
+            uint k0 = kt * 32u;
+            if (k0 + 32u <= K) {
+                for (uint m = 0u; m < M; ++m) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(A + uint64_t(m) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        uint wd = words[wi];
+                        half4 a0 = ap[2u * wi + 0u];
+                        half4 a1 = ap[2u * wi + 1u];
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  0u) & 15u]), float(a0.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  4u) & 15u]), float(a0.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >>  8u) & 15u]), float(a0.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 12u) & 15u]), float(a0.w), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 16u) & 15u]), float(a1.x), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 20u) & 15u]), float(a1.y), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 24u) & 15u]), float(a1.z), d);
+                        d = fma(float(MCHK_E2M1_X2_I8[(wd >> 28u) & 15u]), float(a1.w), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            } else {
+                for (uint m = 0u; m < M; ++m) {
+                    float d = 0.0f;
+                    for (uint b = 0u; b < 16u; ++b) {
+                        uint byte = (words[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu;
+                        uint g0 = k0 + 2u * b;
+                        if (g0 < K) d = fma(float(MCHK_E2M1_X2_I8[byte & 15u]), float(A[uint64_t(m)*K + g0]), d);
+                        if (g0 + 1u < K) d = fma(float(MCHK_E2M1_X2_I8[byte >> 4u]), float(A[uint64_t(m)*K + g0 + 1u]), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            }
+        }
+    }
+    for (uint m = 0u; m < M; ++m) {
+        sm_part[warp * 32u + lane] = acc[m];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u && n < N) {
+            float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                    + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+            store_out(out, uint64_t(m) * N + n, t, p.flags);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// 4. MXFP3 Bit-Sliced GEMV (M = 1 dedicated & M = 2..8 small-M)
+// ============================================================================
 kernel void linear_mxfp3_gemv(constant GemmParams& p [[buffer(0)]],
                               device const half* A [[buffer(1)]],
                               device const uint8_t* W_data [[buffer(2)]],
@@ -425,14 +492,18 @@ kernel void linear_mxfp3_gemv(constant GemmParams& p [[buffer(0)]],
                               device void* out [[buffer(4)]],
                               uint n_tile [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-    uint M = p.M, N = p.N, K = p.K;
+    uint N = p.N, K = p.K;
     uint Ktiles = (K + 31u) / 32u;
-    threadgroup float sm_part[3 * 8 * 32];
+    threadgroup float sm_part[8 * 32];
+
+    float lut_f[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.lut[i]);
 
     uint lane = tid & 31u;
     uint warp = tid >> 5u;
     uint n = n_tile * 32u + lane;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    float acc = 0.0f;
 
     if (n < N) {
         for (uint kt = warp; kt < Ktiles; kt += 8u) {
@@ -440,88 +511,136 @@ kernel void linear_mxfp3_gemv(constant GemmParams& p [[buffer(0)]],
             device const uint8_t* tile = W_data + tile_idx * 384ull;
             uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
             uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
-            float w[32];
-            #pragma clang loop unroll(full)
-            for (uint kk = 0u; kk < 32u; ++kk) {
-                uint lo2;
-                if (kk < 16u) lo2 = (lo.x >> (kk * 2u)) & 3u;
-                else lo2 = (lo.y >> ((kk - 16u) * 2u)) & 3u;
-                uint hi1 = (hi >> kk) & 1u;
-                uint code = (hi1 << 2u) | lo2;
-                w[kk] = float(p.lut[code]);
-            }
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
             uint k0 = kt * 32u;
+            float d = 0.0f;
             if (k0 + 32u <= K) {
+                device const half4* ap = reinterpret_cast<device const half4*>(A + k0);
                 #pragma clang loop unroll(full)
-                for (uint q = 0u; q < 8u; ++q) {
-                    half4 a0 = *reinterpret_cast<device const half4*>(A + k0 + q * 4u);
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[q];
                     uint kk = q * 4u;
-                    d0 = fma(w[kk + 0u], float(a0.x), d0);
-                    d0 = fma(w[kk + 1u], float(a0.y), d0);
-                    d0 = fma(w[kk + 2u], float(a0.z), d0);
-                    d0 = fma(w[kk + 3u], float(a0.w), d0);
-                    if (M > 1u) {
-                        half4 a1 = *reinterpret_cast<device const half4*>(A + uint64_t(K) + k0 + q * 4u);
-                        d1 = fma(w[kk + 0u], float(a1.x), d1);
-                        d1 = fma(w[kk + 1u], float(a1.y), d1);
-                        d1 = fma(w[kk + 2u], float(a1.z), d1);
-                        d1 = fma(w[kk + 3u], float(a1.w), d1);
-                    }
-                    if (M > 2u) {
-                        half4 a2 = *reinterpret_cast<device const half4*>(A + uint64_t(2u * K) + k0 + q * 4u);
-                        d2 = fma(w[kk + 0u], float(a2.x), d2);
-                        d2 = fma(w[kk + 1u], float(a2.y), d2);
-                        d2 = fma(w[kk + 2u], float(a2.z), d2);
-                        d2 = fma(w[kk + 3u], float(a2.w), d2);
-                    }
+                    d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                    d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                    d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                    d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                }
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[4u + q];
+                    uint kk = q * 4u;
+                    uint hk = 16u + kk;
+                    d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                    d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                    d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                    d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint kk = 0u; kk < 32u; ++kk) {
-                    uint gk = k0 + kk;
-                    if (gk < K) {
-                        float a0 = float(A[gk]);
-                        d0 = fma(w[kk], a0, d0);
-                        if (M > 1u) d1 = fma(w[kk], float(A[uint64_t(K) + gk]), d1);
-                        if (M > 2u) d2 = fma(w[kk], float(A[uint64_t(2u * K) + gk]), d2);
-                    }
+                for (uint kk = 0u; kk < 32u && k0 + kk < K; ++kk) {
+                    uint lo2 = (kk < 16u) ? ((lo.x >> (kk * 2u)) & 3u) : ((lo.y >> ((kk - 16u) * 2u)) & 3u);
+                    uint code = (((hi >> kk) & 1u) << 2u) | lo2;
+                    d = fma(lut_f[code], float(A[k0 + kk]), d);
                 }
             }
             float sc = p.lut_scale *
                        mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
-            acc0 = fma(d0, sc, acc0);
-            if (M > 1u) acc1 = fma(d1, sc, acc1);
-            if (M > 2u) acc2 = fma(d2, sc, acc2);
+            acc = fma(d, sc, acc);
         }
     }
-
-    sm_part[(0u * 8u + warp) * 32u + lane] = acc0;
-    sm_part[(1u * 8u + warp) * 32u + lane] = acc1;
-    sm_part[(2u * 8u + warp) * 32u + lane] = acc2;
+    sm_part[warp * 32u + lane] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (warp == 0u && n < N) {
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-        for (uint w = 0u; w < 8u; ++w) {
-            t0 += sm_part[(0u * 8u + w) * 32u + lane];
-            t1 += sm_part[(1u * 8u + w) * 32u + lane];
-            t2 += sm_part[(2u * 8u + w) * 32u + lane];
-        }
-        store_out(out, uint64_t(0u) * N + n, t0, p.flags);
-        if (M > 1u) store_out(out, uint64_t(1u) * N + n, t1, p.flags);
-        if (M > 2u) store_out(out, uint64_t(2u) * N + n, t2, p.flags);
+        float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+        store_out(out, uint64_t(n), t, p.flags);
     }
 }
 
-// ---------------------------------------------------------------------------
-// NAX int8 x int8 -> int32 GEMMs (M > 1, also valid for any M)
-//
-// Tile: BM=64, BN=64, BK=32, 4 SIMD-groups = 128 threads. Each K=32 block:
-//   - quantize/dequantize A into threadgroup int8 [64][32] + per-row scale
-//   - dequantize W into threadgroup int8 [64][32] + per-row scale
-//   - NAX matmul2d int8 x int8 -> int32 (multiply), scale-accumulate into fp32
+kernel void linear_mxfp3_gemv_smallm(constant GemmParams& p [[buffer(0)]],
+                                     device const half* A [[buffer(1)]],
+                                     device const uint8_t* W_data [[buffer(2)]],
+                                     device const uint8_t* W_scales [[buffer(3)]],
+                                     device void* out [[buffer(4)]],
+                                     uint n_tile [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    uint M = p.M, N = p.N, K = p.K;
+    uint Ktiles = (K + 31u) / 32u;
+    threadgroup float sm_part[8 * 32];
+
+    float lut_f[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.lut[i]);
+
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    uint n = n_tile * 32u + lane;
+    float acc[8];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+
+    if (n < N) {
+        for (uint kt = warp; kt < Ktiles; kt += 8u) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            device const uint8_t* tile = W_data + tile_idx * 384ull;
+            uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+            uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+            float sc = p.lut_scale *
+                       mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(lane)], p.flags);
+            uint k0 = kt * 32u;
+            if (k0 + 32u <= K) {
+                for (uint m = 0u; m < M; ++m) {
+                    device const half4* ap = reinterpret_cast<device const half4*>(A + uint64_t(m) * K + k0);
+                    float d = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[q];
+                        uint kk = q * 4u;
+                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint q = 0u; q < 4u; ++q) {
+                        half4 a = ap[4u + q];
+                        uint kk = q * 4u;
+                        uint hk = 16u + kk;
+                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
+                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
+                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
+                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            } else {
+                for (uint m = 0u; m < M; ++m) {
+                    float d = 0.0f;
+                    for (uint kk = 0u; kk < 32u && k0 + kk < K; ++kk) {
+                        uint lo2 = (kk < 16u) ? ((lo.x >> (kk * 2u)) & 3u) : ((lo.y >> ((kk - 16u) * 2u)) & 3u);
+                        uint code = (((hi >> kk) & 1u) << 2u) | lo2;
+                        d = fma(lut_f[code], float(A[uint64_t(m)*K + k0 + kk]), d);
+                    }
+                    acc[m] = fma(d, sc, acc[m]);
+                }
+            }
+        }
+    }
+    for (uint m = 0u; m < M; ++m) {
+        sm_part[warp * 32u + lane] = acc[m];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u && n < N) {
+            float t = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                    + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
+            store_out(out, uint64_t(m) * N + n, t, p.flags);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// 5. NAX int8 x int8 -> int32 GEMMs (M > 8)
+// Tile: BM=64, BN=64, BK=32, 4 SIMD-groups = 128 threads.
 // Grid: (ceil(N/64), ceil(M/64), 1), threads = 128.
-// ---------------------------------------------------------------------------
+// ============================================================================
 
 // ---- INT8_BLK32 ----
 kernel void linear_int8_blk32_gemm_nax(constant GemmParams& p [[buffer(0)]],
@@ -555,7 +674,6 @@ kernel void linear_int8_blk32_gemm_nax(constant GemmParams& p [[buffer(0)]],
     for (uint i = 0u; i < 32u; ++i) acc[i] = 0.0f;
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
-        // Quantize A tile rows (threads 0..63 each own one row of 32)
         if (tid < 64u) {
             uint lm = tid;
             uint gm = m0 + lm;
@@ -573,52 +691,38 @@ kernel void linear_int8_blk32_gemm_nax(constant GemmParams& p [[buffer(0)]],
             sA[lm] = scale;
             #pragma clang loop unroll(full)
             for (uint kk = 0u; kk < 32u; ++kk) {
-                float qv = rint(vals[kk] * inv);
-                qv = clamp(qv, -127.0f, 127.0f);
+                float qv = clamp(rint(vals[kk] * inv), -127.0f, 127.0f);
                 smA[lm * 32u + kk] = int8_t(int(qv));
             }
         }
-        // Load B tile: 2 threads per output row, 16 K values each
         {
-            uint ln = tid >> 1u;         // 0..63
-            uint kh = tid & 1u;          // 0/1
+            uint ln = tid >> 1u;
+            uint kh = tid & 1u;
             uint gn = n0 + ln;
             uint khalf_base = kh * 16u;
             if (gn < N) {
                 uint n_tile = (n0 >> 5u) + (ln >> 5u);
                 uint row = ln & 31u;
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-                device const uint8_t* src = reinterpret_cast<device const uint8_t*>(W_data) +
-                                            tile_idx * 1024ull + uint64_t(row) * 32ull + khalf_base;
-                uint4 wv = *reinterpret_cast<device const uint4*>(src);
-                uint words[4];
-                words[0] = wv.x; words[1] = wv.y; words[2] = wv.z; words[3] = wv.w;
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 16u; ++j) {
-                    uint wd = words[j >> 2u];
-                    int8_t qb = int8_t((wd >> ((j & 3u) * 8u)) & 0xFFu);
-                    smB[ln * 32u + khalf_base + j] = qb;
-                }
+                device const uint4* src = reinterpret_cast<device const uint4*>(
+                    reinterpret_cast<device const uint8_t*>(W_data) +
+                    tile_idx * 1024ull + uint64_t(row) * 32ull + khalf_base);
+                *reinterpret_cast<threadgroup uint4*>(smB + ln * 32u + khalf_base) = *src;
                 if (kh == 0u) {
                     sB[ln] = float(W_scales[tile_idx * 32ull + uint64_t(row)]);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 16u; ++j) smB[ln * 32u + khalf_base + j] = int8_t(0);
+                *reinterpret_cast<threadgroup uint4*>(smB + ln * 32u + khalf_base) = uint4(0u);
                 if (kh == 0u) sB[ln] = 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         op.run(tA, tB, cT);
-
         #pragma clang loop unroll(full)
         for (uint16_t i = 0u; i < 32u; ++i) {
             if (cT.is_valid_element(i)) {
                 auto idx = cT.get_multidimensional_index(i);
-                uint nl = uint(idx[0]);
-                uint ml = uint(idx[1]);
-                acc[i] = fma(float(cT[i]), sA[ml] * sB[nl], acc[i]);
+                acc[i] = fma(float(cT[i]), sA[uint(idx[1])] * sB[uint(idx[0])], acc[i]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -628,10 +732,8 @@ kernel void linear_int8_blk32_gemm_nax(constant GemmParams& p [[buffer(0)]],
     for (uint16_t i = 0u; i < 32u; ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            uint nl = uint(idx[0]);
-            uint ml = uint(idx[1]);
-            uint gm = m0 + ml;
-            uint gn = n0 + nl;
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
             if (gm < M && gn < N) {
                 store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
             }
@@ -688,8 +790,7 @@ kernel void linear_mxfp4_gemm_nax(constant GemmParams& p [[buffer(0)]],
             sA[lm] = scale;
             #pragma clang loop unroll(full)
             for (uint kk = 0u; kk < 32u; ++kk) {
-                float qv = rint(vals[kk] * inv);
-                qv = clamp(qv, -127.0f, 127.0f);
+                float qv = clamp(rint(vals[kk] * inv), -127.0f, 127.0f);
                 smA[lm * 32u + kk] = int8_t(int(qv));
             }
         }
@@ -702,40 +803,33 @@ kernel void linear_mxfp4_gemm_nax(constant GemmParams& p [[buffer(0)]],
                 uint n_tile = (n0 >> 5u) + (ln >> 5u);
                 uint row = ln & 31u;
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-                device const uint8_t* src = W_data + tile_idx * 512ull +
-                                            uint64_t(row) * 16ull + uint64_t(kh) * 8ull;
-                uint2 wv = *reinterpret_cast<device const uint2*>(src);
-                uint bytes[8];
-                bytes[0] = wv.x & 0xFFu; bytes[1] = (wv.x >> 8) & 0xFFu;
-                bytes[2] = (wv.x >> 16) & 0xFFu; bytes[3] = (wv.x >> 24) & 0xFFu;
-                bytes[4] = wv.y & 0xFFu; bytes[5] = (wv.y >> 8) & 0xFFu;
-                bytes[6] = (wv.y >> 16) & 0xFFu; bytes[7] = (wv.y >> 24) & 0xFFu;
-                #pragma clang loop unroll(full)
-                for (uint b = 0u; b < 8u; ++b) {
-                    uint byte = bytes[b];
-                    smB[ln * 32u + khalf_base + 2u * b + 0u] = MCHK_E2M1_X2_I8[byte & 15u];
-                    smB[ln * 32u + khalf_base + 2u * b + 1u] = MCHK_E2M1_X2_I8[byte >> 4u];
-                }
+                uint2 wv = *reinterpret_cast<device const uint2*>(
+                    W_data + tile_idx * 512ull + uint64_t(row) * 16ull + uint64_t(kh) * 8ull);
+                char4 q0 = char4(MCHK_E2M1_X2_I8[(wv.x >>  0u) & 15u], MCHK_E2M1_X2_I8[(wv.x >>  4u) & 15u],
+                                 MCHK_E2M1_X2_I8[(wv.x >>  8u) & 15u], MCHK_E2M1_X2_I8[(wv.x >> 12u) & 15u]);
+                char4 q1 = char4(MCHK_E2M1_X2_I8[(wv.x >> 16u) & 15u], MCHK_E2M1_X2_I8[(wv.x >> 20u) & 15u],
+                                 MCHK_E2M1_X2_I8[(wv.x >> 24u) & 15u], MCHK_E2M1_X2_I8[(wv.x >> 28u) & 15u]);
+                char4 q2 = char4(MCHK_E2M1_X2_I8[(wv.y >>  0u) & 15u], MCHK_E2M1_X2_I8[(wv.y >>  4u) & 15u],
+                                 MCHK_E2M1_X2_I8[(wv.y >>  8u) & 15u], MCHK_E2M1_X2_I8[(wv.y >> 12u) & 15u]);
+                char4 q3 = char4(MCHK_E2M1_X2_I8[(wv.y >> 16u) & 15u], MCHK_E2M1_X2_I8[(wv.y >> 20u) & 15u],
+                                 MCHK_E2M1_X2_I8[(wv.y >> 24u) & 15u], MCHK_E2M1_X2_I8[(wv.y >> 28u) & 15u]);
+                *reinterpret_cast<threadgroup uint4*>(smB + ln * 32u + khalf_base) =
+                    uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
                 if (kh == 0u) {
                     sB[ln] = 0.5f * mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(row)], p.flags);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 16u; ++j) smB[ln * 32u + khalf_base + j] = int8_t(0);
+                *reinterpret_cast<threadgroup uint4*>(smB + ln * 32u + khalf_base) = uint4(0u);
                 if (kh == 0u) sB[ln] = 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         op.run(tA, tB, cT);
-
         #pragma clang loop unroll(full)
         for (uint16_t i = 0u; i < 32u; ++i) {
             if (cT.is_valid_element(i)) {
                 auto idx = cT.get_multidimensional_index(i);
-                uint nl = uint(idx[0]);
-                uint ml = uint(idx[1]);
-                acc[i] = fma(float(cT[i]), sA[ml] * sB[nl], acc[i]);
+                acc[i] = fma(float(cT[i]), sA[uint(idx[1])] * sB[uint(idx[0])], acc[i]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -745,10 +839,8 @@ kernel void linear_mxfp4_gemm_nax(constant GemmParams& p [[buffer(0)]],
     for (uint16_t i = 0u; i < 32u; ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            uint nl = uint(idx[0]);
-            uint ml = uint(idx[1]);
-            uint gm = m0 + ml;
-            uint gn = n0 + nl;
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
             if (gm < M && gn < N) {
                 store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
             }
@@ -805,8 +897,7 @@ kernel void linear_mxfp3_gemm_nax(constant GemmParams& p [[buffer(0)]],
             sA[lm] = scale;
             #pragma clang loop unroll(full)
             for (uint kk = 0u; kk < 32u; ++kk) {
-                float qv = rint(vals[kk] * inv);
-                qv = clamp(qv, -127.0f, 127.0f);
+                float qv = clamp(rint(vals[kk] * inv), -127.0f, 127.0f);
                 smA[lm * 32u + kk] = int8_t(int(qv));
             }
         }
@@ -827,30 +918,24 @@ kernel void linear_mxfp3_gemm_nax(constant GemmParams& p [[buffer(0)]],
                 for (uint j = 0u; j < 16u; ++j) {
                     uint lo2 = (lo >> (j * 2u)) & 3u;
                     uint hi1 = (hi_bits >> j) & 1u;
-                    uint code = (hi1 << 2u) | lo2;
-                    smB[ln * 32u + khalf_base + j] = p.lut[code];
+                    smB[ln * 32u + khalf_base + j] = p.lut[(hi1 << 2u) | lo2];
                 }
                 if (kh == 0u) {
                     sB[ln] = p.lut_scale *
                              mchk_weight_scale(W_scales[tile_idx * 32ull + uint64_t(row)], p.flags);
                 }
             } else {
-                #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 16u; ++j) smB[ln * 32u + khalf_base + j] = int8_t(0);
+                *reinterpret_cast<threadgroup uint4*>(smB + ln * 32u + khalf_base) = uint4(0u);
                 if (kh == 0u) sB[ln] = 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         op.run(tA, tB, cT);
-
         #pragma clang loop unroll(full)
         for (uint16_t i = 0u; i < 32u; ++i) {
             if (cT.is_valid_element(i)) {
                 auto idx = cT.get_multidimensional_index(i);
-                uint nl = uint(idx[0]);
-                uint ml = uint(idx[1]);
-                acc[i] = fma(float(cT[i]), sA[ml] * sB[nl], acc[i]);
+                acc[i] = fma(float(cT[i]), sA[uint(idx[1])] * sB[uint(idx[0])], acc[i]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -860,10 +945,8 @@ kernel void linear_mxfp3_gemm_nax(constant GemmParams& p [[buffer(0)]],
     for (uint16_t i = 0u; i < 32u; ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
-            uint nl = uint(idx[0]);
-            uint ml = uint(idx[1]);
-            uint gm = m0 + ml;
-            uint gn = n0 + nl;
+            uint gm = m0 + uint(idx[1]);
+            uint gn = n0 + uint(idx[0]);
             if (gm < M && gn < N) {
                 store_out(out, uint64_t(gm) * N + gn, acc[i], p.flags);
             }
@@ -871,12 +954,11 @@ kernel void linear_mxfp3_gemm_nax(constant GemmParams& p [[buffer(0)]],
     }
 }
 
-// ---------------------------------------------------------------------------
-// Exact FP32 LM head from MCHK_INT8_BLK32 output.weight.
-// Grid x = ceil(N/128); Y = 1 when M <= 4, else ceil(M/16).
-// Threads = 128 always. M <= 4 uses a lane-per-row GEMV path (weights read
-// once per token chunk); M > 4 uses a 16x128 SIMT fp32 GEMM tile.
-// ---------------------------------------------------------------------------
+// ============================================================================
+// 6. Exact FP32 LM Head from MCHK_INT8_BLK32 output.weight
+//    - lm_head_int8_blk32_f32: fast low-smem (1 KB!) GEMV/small-M for M = 1..8
+//      Grid: (ceil(N/128), 1, 1), threads = 128
+// ============================================================================
 kernel void lm_head_int8_blk32_f32(constant GemmParams& p [[buffer(0)]],
                                    device const void* A [[buffer(1)]],
                                    device const int8_t* W_data [[buffer(2)]],
@@ -884,8 +966,7 @@ kernel void lm_head_int8_blk32_f32(constant GemmParams& p [[buffer(0)]],
                                    device float* logits [[buffer(4)]],
                                    uint2 tgid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float smA[16 * 32];
-    threadgroup float smW[128 * 32];
+    threadgroup float smA[8 * 32]; // Only 1 KB threadgroup memory -> max occupancy!
 
     uint M = p.M, N = p.N, K = p.K;
     uint Ktiles = (K + 31u) / 32u;
@@ -893,142 +974,99 @@ kernel void lm_head_int8_blk32_f32(constant GemmParams& p [[buffer(0)]],
     device const half* Ah = reinterpret_cast<device const half*>(A);
     device const float* Af = reinterpret_cast<device const float*>(A);
 
-    if (M <= 4u) {
-        uint warp = tid >> 5u;       // 0..3
-        uint lane = tid & 31u;       // row within n_tile
-        uint n_tile = tgid.x * 4u + warp;
-        uint n = n_tile * 32u + lane;
-        bool valid = (n < N);
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint m_start = tgid.y * 8u;
+    uint m_cnt = (m_start < M) ? min(8u, M - m_start) : 0u;
+    if (m_cnt == 0u) return;
 
+    uint warp = tid >> 5u;       // 0..3
+    uint lane = tid & 31u;       // row within n_tile
+    uint n_tile = tgid.x * 4u + warp;
+    uint n = n_tile * 32u + lane;
+    bool valid = (n < N);
+
+    if (m_cnt == 1u) {
+        float acc = 0.0f;
         for (uint kt = 0u; kt < Ktiles; ++kt) {
-            // Stage A rows [M,32] into smA (use first 4*32 floats)
-            for (uint idx = tid; idx < M * 32u; idx += 128u) {
-                uint m = idx >> 5u;
-                uint kk = idx & 31u;
-                uint gk = kt * 32u + kk;
+            if (tid < 32u) {
+                uint gk = kt * 32u + tid;
                 float v = 0.0f;
                 if (gk < K) {
-                    uint64_t off = uint64_t(m) * K + gk;
+                    uint64_t off = uint64_t(m_start) * K + gk;
                     v = a_f32 ? Af[off] : float(Ah[off]);
                 }
-                smA[idx] = v;
+                smA[tid] = v;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
             if (valid) {
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-                device const uint8_t* ptr = reinterpret_cast<device const uint8_t*>(W_data) +
-                                            tile_idx * 1024ull + uint64_t(lane) * 32ull;
-                uint4 wv0 = *reinterpret_cast<device const uint4*>(ptr);
-                uint4 wv1 = *reinterpret_cast<device const uint4*>(ptr + 16);
-                uint words[8];
-                words[0] = wv0.x; words[1] = wv0.y; words[2] = wv0.z; words[3] = wv0.w;
-                words[4] = wv1.x; words[5] = wv1.y; words[6] = wv1.z; words[7] = wv1.w;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                device const uint4* wp = reinterpret_cast<device const uint4*>(
+                    reinterpret_cast<device const uint8_t*>(W_data) + tile_idx * 1024ull + uint64_t(lane) * 32ull);
+                uint4 v0 = wp[0];
+                uint4 v1 = wp[1];
+                uint ws[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                float d = 0.0f;
                 #pragma clang loop unroll(full)
                 for (uint j = 0u; j < 8u; ++j) {
-                    uint wd = words[j];
-                    #pragma clang loop unroll(full)
-                    for (uint b = 0u; b < 4u; ++b) {
-                        int qi = int(int8_t((wd >> (b * 8u)) & 0xFFu));
-                        float fq = float(qi);
-                        uint kk = j * 4u + b;
-                        d0 = fma(fq, smA[0u * 32u + kk], d0);
-                        if (M > 1u) d1 = fma(fq, smA[1u * 32u + kk], d1);
-                        if (M > 2u) d2 = fma(fq, smA[2u * 32u + kk], d2);
-                        if (M > 3u) d3 = fma(fq, smA[3u * 32u + kk], d3);
-                    }
+                    char4 q = as_type<char4>(ws[j]);
+                    uint kk = j * 4u;
+                    d = fma(float(q.x), smA[kk + 0u], d);
+                    d = fma(float(q.y), smA[kk + 1u], d);
+                    d = fma(float(q.z), smA[kk + 2u], d);
+                    d = fma(float(q.w), smA[kk + 3u], d);
                 }
                 float sc = float(W_scales[tile_idx * 32ull + uint64_t(lane)]);
-                acc0 = fma(d0, sc, acc0);
-                if (M > 1u) acc1 = fma(d1, sc, acc1);
-                if (M > 2u) acc2 = fma(d2, sc, acc2);
-                if (M > 3u) acc3 = fma(d3, sc, acc3);
+                acc = fma(d, sc, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        if (valid) {
-            logits[uint64_t(0u) * N + n] = acc0;
-            if (M > 1u) logits[uint64_t(1u) * N + n] = acc1;
-            if (M > 2u) logits[uint64_t(2u) * N + n] = acc2;
-            if (M > 3u) logits[uint64_t(3u) * N + n] = acc3;
-        }
+        if (valid) logits[uint64_t(m_start) * N + n] = acc;
         return;
     }
 
-    // M > 4 path: BM=16, BN=128, 128 threads = 4 m-groups x 32 n-groups
-    uint m0 = tgid.y * 16u;
-    uint n0 = tgid.x * 128u;
-    uint tid_m = tid >> 5u;   // 0..3
-    uint tid_n = tid & 31u;   // 0..31
-    float acc[4][4];
+    float acc[8];
     #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i)
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0f;
+    for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
-        // Load A tile [16,32]
-        for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
-            uint lm = idx >> 5u;
-            uint lk = idx & 31u;
-            uint gm = m0 + lm;
-            uint gk = kt * 32u + lk;
+        for (uint idx = tid; idx < m_cnt * 32u; idx += 128u) {
+            uint m = idx >> 5u;
+            uint kk = idx & 31u;
+            uint gk = kt * 32u + kk;
             float v = 0.0f;
-            if (gm < M && gk < K) {
-                uint64_t off = uint64_t(gm) * K + gk;
+            if (gk < K) {
+                uint64_t off = uint64_t(m_start + m) * K + gk;
                 v = a_f32 ? Af[off] : float(Ah[off]);
             }
             smA[idx] = v;
         }
-        // Dequantize W tile [128,32] into smW as fp32
-        for (uint idx = tid; idx < 128u * 32u; idx += 128u) {
-            uint ln = idx >> 5u;
-            uint lk = idx & 31u;
-            uint gn = n0 + ln;
-            uint gk = kt * 32u + lk;
-            float v = 0.0f;
-            if (gn < N && gk < K) {
-                uint n_tile = gn >> 5u;
-                uint row = gn & 31u;
-                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
-                int qv = int(W_data[tile_idx * 1024ull + uint64_t(row) * 32ull + uint64_t(lk)]);
-                float sc = float(W_scales[tile_idx * 32ull + uint64_t(row)]);
-                v = float(qv) * sc;
-            }
-            smW[idx] = v;
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint kk = 0u; kk < 32u; ++kk) {
-            float a[4];
-            float w[4];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i)
-                a[i] = smA[(tid_m * 4u + i) * 32u + kk];
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 4u; ++j)
-                w[j] = smW[(tid_n * 4u + j) * 32u + kk];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 4u; ++i)
+        if (valid) {
+            uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+            device const uint4* wp = reinterpret_cast<device const uint4*>(
+                reinterpret_cast<device const uint8_t*>(W_data) + tile_idx * 1024ull + uint64_t(lane) * 32ull);
+            uint4 v0 = wp[0];
+            uint4 v1 = wp[1];
+            uint ws[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            float sc = float(W_scales[tile_idx * 32ull + uint64_t(lane)]);
+            for (uint m = 0u; m < m_cnt; ++m) {
+                float d = 0.0f;
                 #pragma clang loop unroll(full)
-                for (uint j = 0u; j < 4u; ++j)
-                    acc[i][j] = fma(a[i], w[j], acc[i][j]);
+                for (uint j = 0u; j < 8u; ++j) {
+                    char4 q = as_type<char4>(ws[j]);
+                    uint kk = m * 32u + j * 4u;
+                    d = fma(float(q.x), smA[kk + 0u], d);
+                    d = fma(float(q.y), smA[kk + 1u], d);
+                    d = fma(float(q.z), smA[kk + 2u], d);
+                    d = fma(float(q.w), smA[kk + 3u], d);
+                }
+                acc[m] = fma(d, sc, acc[m]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 4u; ++i) {
-        uint gm = m0 + tid_m * 4u + i;
-        if (gm >= M) continue;
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < 4u; ++j) {
-            uint gn = n0 + tid_n * 4u + j;
-            if (gn >= N) continue;
-            logits[uint64_t(gm) * N + gn] = acc[i][j];
+    if (valid) {
+        for (uint m = 0u; m < m_cnt; ++m) {
+            logits[uint64_t(m_start + m) * N + n] = acc[m];
         }
     }
 }

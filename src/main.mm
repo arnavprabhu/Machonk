@@ -113,6 +113,7 @@ struct Args {
     int prefill_logit_rows = 1;
     bool dump_logits = false;
     bool bench = false;
+    bool profile = false;
     bool help = false;
     bool verbose = false;
 };
@@ -156,6 +157,7 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--max-seq-len") a.max_seq_len = std::atoi(need("--max-seq-len"));
         else if (k == "--dump-logits") a.dump_logits = true;
         else if (k == "--bench") a.bench = true;
+        else if (k == "--profile") a.profile = true;
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
         else {
@@ -651,6 +653,14 @@ int main(int argc, char** argv) {
         }
         if (args.dump_logits) args.prefill_logit_rows = 8;
         if (args.bench) return run_bench(args);
+        if (args.profile) {
+            MchkModel model; Engine engine;
+            id<MTLDevice> device = nil; id<MTLResidencySet> res_set = nil;
+            if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+            std::string err;
+            if (!engine.profile_breakdown(&err)) { fprintf(stderr, "profile error: %s\n", err.c_str()); return 1; }
+            return 0;
+        }
         if (args.dump_logits) {
             if (args.prompts_path.empty() || args.out_path.empty()) {
                 fprintf(stderr, "error: --dump-logits requires --prompts and --out\n");

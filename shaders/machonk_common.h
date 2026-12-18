@@ -89,8 +89,18 @@ static inline float mchk_fp8_e4m3_to_float(uint8_t v) {
     return sign ? -val : val;
 }
 
-// MXFP weight scale byte -> float honoring MCHK_FLAG_FP8_SCALE.
+// Unsigned E5M3 scale byte (5-bit exponent bias=23, 3-bit mantissa) -> float.
+// 0 encodes 0.0f. Range: 2^-22 (~2.4e-7) .. 480.0 with 8x finer steps than UE8M0.
+static inline float mchk_ue5m3_to_float(uint8_t v) {
+    if (v == 0u) return 0.0f;
+    uint32_t ex = (uint32_t(v) >> 3u) + 104u;
+    uint32_t man = (uint32_t(v) & 7u) << 20u;
+    return as_type<float>((ex << 23u) | man);
+}
+
+// MXFP weight scale byte -> float honoring MCHK_FLAG_UE5M3_SCALE / MCHK_FLAG_FP8_SCALE.
 static inline float mchk_weight_scale(uint8_t s, uint32_t flags) {
+    if (flags & MCHK_FLAG_UE5M3_SCALE) return mchk_ue5m3_to_float(s);
     if (flags & MCHK_FLAG_FP8_SCALE) return mchk_fp8_e4m3_to_float(s);
     return mchk_ue8m0_to_float(s);
 }

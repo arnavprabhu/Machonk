@@ -84,6 +84,7 @@ typedef enum MchkDType : uint32_t {
 #define MCHK_FLAG_FP8_SCALE     (1u << 0) // scales are FP8 E4M3 instead of UE8M0
 #define MCHK_FLAG_PER_ROW_SCALE (1u << 1) // 1 fp16 scale per row instead of per-32
 #define MCHK_FLAG_TRANSPOSED    (1u << 2) // stored as [K, N] instead of [N, K]
+#define MCHK_FLAG_UE5M3_SCALE   (1u << 3) // scales are unsigned E5M3 (bias=23, 3 mant bits)
 
 // Mixer and FFN types per decoder block
 typedef enum MchkMixerType : uint8_t {
