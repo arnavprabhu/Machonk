@@ -1689,9 +1689,15 @@ struct Engine::Impl {
             if (!(w.expert_norm = req(p + ".expert_norm.weight"))) return false;
             if (!(w.shared_w1 = req(p + ".shared.w1"))) return false;
             if (!(w.shared_w2 = req(p + ".shared.w2"))) return false;
-            if (!(w.table = req(p + ".expert_table"))) return false;
-            if (!(w.w1_blob = req(p + ".experts_w1_blob"))) return false;
-            if (!(w.w2_blob = req(p + ".experts_w2_blob"))) return false;
+            if (cfg.offload_experts_path.empty()) {
+                if (!(w.table = req(p + ".expert_table"))) return false;
+                if (!(w.w1_blob = req(p + ".experts_w1_blob"))) return false;
+                if (!(w.w2_blob = req(p + ".experts_w2_blob"))) return false;
+            } else {
+                w.table = model->find(p + ".expert_table");
+                w.w1_blob = model->find(p + ".experts_w1_blob");
+                w.w2_blob = model->find(p + ".experts_w2_blob");
+            }
             return true;
         };
 
@@ -1763,6 +1769,22 @@ struct Engine::Impl {
     // -----------------------------------------------------------------------
     void enc_embed(Ctx& ctx, id<MTLBuffer> ids, NSUInteger ids_off_elems, uint32_t T,
                    id<MTLBuffer> out, NSUInteger out_off_elems) {
+        if (tok_emb->dtype == MCHK_F16) {
+            set_pipe(ctx, "embed_lookup_f16");
+            id<MTLComputeCommandEncoder> e = ctx.compute();
+            GemmParams p{};
+            p.M = T;
+            p.N = V;
+            p.K = D;
+            p.dtype = MCHK_F16;
+            p.flags = tok_emb->flags;
+            set_params(e, p);
+            bind(e, ids, ids_off_elems * 4, 1);
+            bind(e, model->slab_buffer(tok_emb->slab_id), (NSUInteger)tok_emb->data_offset, 2);
+            bind(e, out, out_off_elems * 2, 3);
+            dispatch(e, ceil_div(T * D, 256), 1, 1, 256);
+            return;
+        }
         set_pipe(ctx, "embed_lookup_int8_row");
         id<MTLComputeCommandEncoder> e = ctx.compute();
         GemmParams p{};
@@ -2008,6 +2030,12 @@ struct Engine::Impl {
     void enc_lm_head_vocab(Ctx& ctx, uint32_t M, id<MTLBuffer> A, NSUInteger A_off_elems,
                            id<MTLBuffer> logits, NSUInteger logits_off_rows, uint32_t vocab_n) {
         uint32_t N_eff = std::min(V, vocab_n);
+        if (out_weight->dtype == MCHK_F16) {
+            WRef w = make_wref(out_weight);
+            w.N = N_eff;
+            enc_linear(ctx, A, A_off_elems, M, D, w, logits, logits_off_rows * N_eff, true);
+            return;
+        }
         set_pipe(ctx, "lm_head_int8_blk32_f32");
         id<MTLComputeCommandEncoder> e = ctx.compute();
         GemmParams p{};
@@ -2957,12 +2985,15 @@ struct Engine::Impl {
             } else {
                 // Token-grouped MoE with compact work-tile indirect dispatch:
                 //   T <= 8: pure SIMT over ONLY active experts
-                //   T > 8:  pure double-buffered NAX 32x128x32 INT8xINT8
+                //   T > 8:  M5 NAX 32x64x32 FP16xFP16 (zero INT8 ReLU^2 quant error!) or 32x128x32 INT8xINT8
+                const bool use_f16_moe_nax =
+                    (use_offload && tok_emb->dtype == MCHK_F16 && getenv("MACHONK_MOE_NAX_I8") == nullptr) ||
+                    (getenv("MACHONK_MOE_NAX_F16") != nullptr);
                 {
                     set_pipe(ctx, "moe_group_sort");
                     id<MTLComputeCommandEncoder> e = ctx.compute();
                     MoeExpertParams sp = ep;
-                    sp.pad0 = moe_E;
+                    sp.pad0 = moe_E | (use_f16_moe_nax ? (1u << 16u) : 0u);
                     set_params(e, sp);
                     bind(e, b_topk_ids, 0, 1);
                     bind(e, b_topk_weights, 0, 2);
@@ -3003,6 +3034,42 @@ struct Engine::Impl {
                     [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
                                          indirectBufferOffset:0
                                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    set_pipe(ctx, "moe_experts_w2_sum");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_expert_slot_out, 0, 1);
+                    bind(e, b_routed_latent, 0, 2);
+                    dispatch(e, ceil_div(T * moe_latent, 256), 1, 1, 256);
+                } else if (use_f16_moe_nax) {
+                    set_pipe(ctx, "moe_grouped_w1_act_nax_f16");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, ep);
+                    bind(e, b_latent, 0, 1);
+                    bind(e, b_moe_tiles, 0, 2);
+                    bind(e, b_moe_sorted_tok, 0, 3);
+                    bind(e, tbuf, toff, 4);
+                    bind(e, w1_buf, 0, 5);
+                    bind(e, b_moe_act_i8, 0, 6);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    MoeExpertParams ep2 = ep;
+                    ep2.pad0 = w2_flags;
+                    set_pipe(ctx, "moe_grouped_w2_nax_f16");
+                    e = ctx.compute();
+                    set_params(e, ep2);
+                    bind(e, b_moe_act_i8, 0, 1);
+                    bind(e, b_moe_tiles, 0, 2);
+                    bind(e, b_moe_sorted_slot, 0, 3);
+                    bind(e, b_moe_sorted_wt, 0, 4);
+                    bind(e, tbuf, toff, 5);
+                    bind(e, w2_buf, 0, 6);
+                    bind(e, b_expert_slot_out, 0, 7);
+                    [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w2
+                                         indirectBufferOffset:0
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     set_pipe(ctx, "moe_experts_w2_sum");
                     e = ctx.compute();
@@ -3397,7 +3464,7 @@ struct Engine::Impl {
         // Preload all kernel pipelines.
         static const char* kKernels[] = {
             "wide_residual_init", "wide_residual_step", "rms_norm_f16", "rms_norm_f32",
-            "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row",
+            "layer_norm_f16", "clamped_relu2_f16", "add_f16", "embed_lookup_int8_row", "embed_lookup_f16",
             "quantize_act_int8_blk32", "quantize_act_int8_blk32_f32", "quantize_act_int8_blk32_tiled",
             "argmax_f32_stage1", "argmax_f32_stage2", "mtp_rms_concat_f16",
             "linear_f16_gemv", "linear_f16_gemv_smallm",
@@ -3423,7 +3490,7 @@ struct Engine::Impl {
             "dsa_mqa_decode_splitk_paged_f16", "dsa_mqa_decode_splitk_paged_i8",
             "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
-            "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
+            "moe_grouped_w1_act_nax", "moe_grouped_w1_act_nax_f16", "moe_grouped_w2_nax_f16", "moe_experts_w2_slot", "moe_experts_w2_sum",
             "moe_grouped_w2_simt", "moe_grouped_w2_nax", "moe_experts_w2_reduce"
         };
         for (const char* kn : kKernels) {
@@ -3512,7 +3579,7 @@ struct Engine::Impl {
         alloc(b_moe_sorted_tok, "moe_sorted_tok", (size_t)C * moe_K * 4);
         alloc(b_moe_sorted_slot, "moe_sorted_slot", (size_t)C * moe_K * 4);
         alloc(b_moe_sorted_wt, "moe_sorted_wt", (size_t)C * moe_K * f32);
-        alloc(b_moe_act_i8, "moe_act_i8", (size_t)C * moe_K * moe_inter);
+        alloc(b_moe_act_i8, "moe_act_i8", (size_t)C * moe_K * moe_inter * half);
         alloc(b_moe_act_sc, "moe_act_sc", (size_t)C * moe_K * ceil_div(moe_inter, 32) * f32);
 
         alloc(b_final_read, "final_read", (size_t)C * D * half);

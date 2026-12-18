@@ -444,6 +444,25 @@ kernel void embed_lookup_int8_row(constant GemmParams& p [[buffer(0)]],
     out[idx] = half(w * s);
 }
 
+kernel void embed_lookup_f16(constant GemmParams& p [[buffer(0)]],
+                             device const int32_t* token_ids [[buffer(1)]],
+                             device const half* weight [[buffer(2)]],
+                             device half* out [[buffer(3)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    uint64_t total = uint64_t(p.M) * uint64_t(p.K);
+    uint64_t idx = uint64_t(tgid) * 256ull + uint64_t(tid);
+    if (idx >= total) return;
+    uint64_t t = idx / uint64_t(p.K);
+    uint64_t k = idx % uint64_t(p.K);
+    int32_t id = token_ids[t];
+    if (id < 0 || uint32_t(id) >= p.N) {
+        out[idx] = half(0.0h);
+        return;
+    }
+    out[idx] = weight[uint64_t(uint32_t(id)) * uint64_t(p.K) + k];
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic activation quantization: fp16 [M,K] -> int8 [M,K] + half scales [M,K/32]
 // ---------------------------------------------------------------------------
