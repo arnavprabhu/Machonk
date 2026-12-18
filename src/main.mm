@@ -114,6 +114,9 @@ struct Args {
     bool dump_logits = false;
     bool bench = false;
     bool profile = false;
+    bool prefix_cache = false;
+    bool test_prefix_cache = false;
+    bool test_vision = false;
     bool help = false;
     bool verbose = false;
 };
@@ -158,6 +161,9 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (k == "--dump-logits") a.dump_logits = true;
         else if (k == "--bench") a.bench = true;
         else if (k == "--profile") a.profile = true;
+        else if (k == "--prefix-cache") a.prefix_cache = true;
+        else if (k == "--test-prefix-cache") a.test_prefix_cache = true;
+        else if (k == "--test-vision") a.test_vision = true;
         else if (k == "--help" || k == "-h") a.help = true;
         else if (k == "--verbose") a.verbose = true;
         else {
@@ -298,6 +304,7 @@ bool setup_model_and_engine(const Args& args, MchkModel& model, Engine& engine,
     ec.max_mtp = 6;
     ec.kv_page_size = 64;
     ec.prefill_logit_rows = args.prefill_logit_rows;
+    ec.enable_prefix_cache = args.prefix_cache || args.test_prefix_cache;
     ec.metallib_path = args.metallib_path.empty() ? default_metallib_path() : args.metallib_path;
     ec.verify_layers_dir = args.verify_dir;
     if (!engine.init(&model, device, res_set, ec, &err)) {
@@ -637,6 +644,95 @@ int run_verify_layers(const Args& args) {
     return 0;
 }
 
+int run_test_prefix_cache(const Args& args) {
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    std::string err;
+    const uint32_t V = model.config().vocab_size;
+
+    // Build two 2,112-token prompts sharing the exact first 2,048 tokens (32 pages of 64)
+    std::vector<int32_t> p1(2112), p2(2112);
+    for (int i = 0; i < 2048; i++) {
+        int32_t tok = 1000 + ((i * 37 + 13) % 8000);
+        p1[i] = tok;
+        p2[i] = tok;
+    }
+    for (int i = 2048; i < 2112; i++) {
+        p1[i] = 2000 + (i - 2048);
+        p2[i] = 3000 + (i - 2048);
+    }
+
+    // 1. Cold baseline on p2 (prefix cache OFF)
+    engine.setPrefixCacheEnabled(false);
+    engine.setMtpEnabled(false);
+    engine.reset();
+    double t0 = now_ms();
+    if (!engine.prefill(p2, &err)) { fprintf(stderr, "cold prefill err: %s\n", err.c_str()); return 1; }
+    double cold_ms = now_ms() - t0;
+    std::vector<float> cold_logits(engine.last_logits(), engine.last_logits() + V);
+
+    // 2. Warm prefix cache with p1, then run p2 with prefix cache ON!
+    engine.setPrefixCacheEnabled(true);
+    engine.reset();
+    if (!engine.prefill(p1, &err)) { fprintf(stderr, "p1 prefill err: %s\n", err.c_str()); return 1; }
+    engine.reset();
+    double t1 = now_ms();
+    if (!engine.prefill(p2, &err)) { fprintf(stderr, "p2 cached prefill err: %s\n", err.c_str()); return 1; }
+    double hit_ms = now_ms() - t1;
+    const float* hit_logits = engine.last_logits();
+
+    float max_diff = 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (uint32_t i = 0; i < V; i++) {
+        float a = cold_logits[i], b = hit_logits[i];
+        max_diff = std::max(max_diff, std::fabs(a - b));
+        dot += (double)a * (double)b;
+        na += (double)a * (double)a;
+        nb += (double)b * (double)b;
+    }
+    double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    int cold_top1 = (int)(std::max_element(cold_logits.begin(), cold_logits.end()) - cold_logits.begin());
+    int hit_top1 = (int)(std::max_element(hit_logits, hit_logits + V) - hit_logits);
+    bool ok = (engine.last_prefix_hit_tokens() == 2048 && cold_top1 == hit_top1 && cos_sim > 0.9999);
+    printf("[prefix-cache-test] hit_tokens=%d/2048 cold_ms=%.1f cached_ms=%.1f speedup=%.2fx cos=%.6f max_diff=%.4f top1=%d/%d (%s)\n",
+           engine.last_prefix_hit_tokens(), cold_ms, hit_ms, cold_ms / std::max(hit_ms, 0.01),
+           cos_sim, max_diff, cold_top1, hit_top1, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int run_test_vision(const Args& args) {
+    MchkModel model;
+    Engine engine;
+    id<MTLDevice> device = nil;
+    id<MTLResidencySet> res_set = nil;
+    if (!setup_model_and_engine(args, model, engine, device, res_set)) return 1;
+    std::string err;
+    const int H = 224, W = 224;
+    std::vector<float> img((size_t)3 * H * W);
+    for (size_t i = 0; i < img.size(); i++) img[i] = float((i * 17) % 256) / 255.0f;
+    std::vector<float> emb;
+    double t0 = now_ms();
+    if (!engine.encode_image(img.data(), H, W, emb, &err)) {
+        fprintf(stderr, "[vision-test] error: %s\n", err.c_str());
+        return 1;
+    }
+    double ms = now_ms() - t0;
+    size_t n_nan = 0;
+    double sum_sq = 0.0;
+    for (float v : emb) {
+        if (!std::isfinite(v)) n_nan++;
+        else sum_sq += (double)v * (double)v;
+    }
+    double rms = std::sqrt(sum_sq / std::max<size_t>(1, emb.size()));
+    printf("[vision-test] %dx%d -> %zu floats (%zu image tokens x %u dim) in %.1f ms | rms=%.4f nan=%zu (%s)\n",
+           H, W, emb.size(), emb.size() / model.config().dim, model.config().dim, ms, rms, n_nan,
+           (n_nan == 0 && rms > 1e-4 && !emb.empty()) ? "PASS" : "FAIL");
+    return (n_nan == 0 && rms > 1e-4 && !emb.empty()) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -652,6 +748,8 @@ int main(int argc, char** argv) {
             return args.help ? 0 : 2;
         }
         if (args.dump_logits) args.prefill_logit_rows = 8;
+        if (args.test_prefix_cache) return run_test_prefix_cache(args);
+        if (args.test_vision) return run_test_vision(args);
         if (args.bench) return run_bench(args);
         if (args.profile) {
             MchkModel model; Engine engine;

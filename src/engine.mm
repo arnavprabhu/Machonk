@@ -382,6 +382,69 @@ struct Engine::Impl {
     uint32_t draft_vocab_limit = 32768;
     int saved_rows = 1;
     const float* last_logits_ptr = nullptr;
+    bool prefix_cache_enabled = false;
+    int last_prefix_hit = 0;
+    struct PrefixCheckpoint {
+        uint64_t hash = 0;
+        int token_count = 0;
+        bool has_mtp = false;
+        std::vector<uint8_t> gdp_conv;
+        std::vector<uint8_t> gdp_ssm;
+        std::vector<uint16_t> last_target_hidden; // [D] fp16 for MTP pos P-1
+    };
+    std::vector<PrefixCheckpoint> prefix_checkpoints;
+
+    static std::vector<uint64_t> compute_page_hashes(const std::vector<int32_t>& tokens, int page_size) {
+        int npages = (int)tokens.size() / page_size;
+        std::vector<uint64_t> hashes((size_t)npages);
+        uint64_t h = 14695981039346656037ULL;
+        for (int p = 0; p < npages; p++) {
+            for (int i = 0; i < page_size; i++) {
+                uint32_t tok = (uint32_t)tokens[(size_t)p * page_size + i];
+                h ^= (uint64_t)tok;
+                h *= 1099511628211ULL;
+            }
+            hashes[(size_t)p] = h;
+        }
+        return hashes;
+    }
+
+    void save_prefix_checkpoint(uint64_t hash, int token_count, bool has_mtp,
+                                const uint16_t* last_hidden_f16) {
+        PrefixCheckpoint cp;
+        cp.hash = hash;
+        cp.token_count = token_count;
+        cp.has_mtp = has_mtp;
+        const size_t conv_slot_bytes = (size_t)gdp_conv_dim * 3 * 2;
+        const size_t ssm_bytes = (size_t)gdp_H * gdp_dv * gdp_dk * 4;
+        cp.gdp_conv.resize(gdp_states.size() * conv_slot_bytes);
+        cp.gdp_ssm.resize(gdp_states.size() * ssm_bytes);
+        for (size_t i = 0; i < gdp_states.size(); i++) {
+            std::memcpy(cp.gdp_conv.data() + i * conv_slot_bytes, gdp_states[i].conv_state.contents,
+                        conv_slot_bytes);
+            std::memcpy(cp.gdp_ssm.data() + i * ssm_bytes, gdp_states[i].ssm_state.contents,
+                        ssm_bytes);
+        }
+        if (last_hidden_f16 != nullptr) {
+            cp.last_target_hidden.assign(last_hidden_f16, last_hidden_f16 + D);
+        }
+        while (!prefix_checkpoints.empty() && prefix_checkpoints.back().token_count >= token_count) {
+            prefix_checkpoints.pop_back();
+        }
+        prefix_checkpoints.push_back(std::move(cp));
+    }
+
+    void restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
+        const size_t conv_slot_bytes = (size_t)gdp_conv_dim * 3 * 2;
+        const size_t ssm_bytes = (size_t)gdp_H * gdp_dv * gdp_dk * 4;
+        for (size_t i = 0; i < gdp_states.size(); i++) {
+            std::memcpy(gdp_states[i].conv_state.contents, cp.gdp_conv.data() + i * conv_slot_bytes,
+                        conv_slot_bytes);
+            std::memcpy(gdp_states[i].ssm_state.contents, cp.gdp_ssm.data() + i * ssm_bytes,
+                        ssm_bytes);
+        }
+    }
+
     uint64_t kv_cache_bytes = 0;
     uint64_t state_bytes = 0;
 
@@ -1999,6 +2062,8 @@ struct Engine::Impl {
         seq_len = 0;
         mtp_seq_len = 0;
         mtp_enabled = false;
+        prefix_cache_enabled = cfg.enable_prefix_cache;
+        last_prefix_hit = 0;
         pending_rollback_c = 0;
         saved_rows = 1;
         last_logits_ptr = nullptr;
@@ -2042,9 +2107,56 @@ struct Engine::Impl {
             return false;
         }
         const int chunk = (int)C;
+        const int page_sz = std::max(1, (int)PAGE);
         const int need_rows = std::min({cfg.prefill_logit_rows, 8, L});
-        for (int s = 0; s < L; s += chunk) {
+
+        int start_pos = 0;
+        last_prefix_hit = 0;
+        bool need_mtp_bridge = false;
+        std::vector<uint64_t> page_hashes;
+        if (prefix_cache_enabled) {
+            page_hashes = compute_page_hashes(tokens, page_sz);
+            int best_idx = -1;
+            for (int i = (int)prefix_checkpoints.size() - 1; i >= 0; i--) {
+                const auto& cp = prefix_checkpoints[(size_t)i];
+                if (cp.token_count > 0 && cp.token_count < L &&
+                    (cp.token_count % page_sz) == 0 &&
+                    (!mtp_enabled || cp.has_mtp)) {
+                    int p_idx = cp.token_count / page_sz - 1;
+                    if (p_idx >= 0 && p_idx < (int)page_hashes.size() &&
+                        page_hashes[(size_t)p_idx] == cp.hash) {
+                        best_idx = i;
+                        break;
+                    }
+                }
+            }
+            if (best_idx >= 0) {
+                const auto& cp = prefix_checkpoints[(size_t)best_idx];
+                restore_prefix_checkpoint(cp);
+                start_pos = cp.token_count;
+                seq_len = start_pos;
+                last_prefix_hit = start_pos;
+                if (mtp_enabled) {
+                    mtp_seq_len = start_pos - 1;
+                    need_mtp_bridge = true;
+                    if (cp.last_target_hidden.size() == (size_t)D) {
+                        std::memcpy(b_pending_mtp_hidden.contents, cp.last_target_hidden.data(),
+                                    (size_t)D * 2);
+                    }
+                }
+                prefix_checkpoints.resize((size_t)best_idx + 1);
+            } else {
+                prefix_checkpoints.clear();
+            }
+        }
+
+        int checkpoint_target = (prefix_cache_enabled && L > page_sz) ? (((L - 1) / page_sz) * page_sz) : 0;
+
+        for (int s = start_pos; s < L;) {
             int T = std::min(chunk, L - s);
+            if (prefix_cache_enabled && checkpoint_target > s && s + T > checkpoint_target) {
+                T = checkpoint_target - s;
+            }
             bool is_last = (s + T == L);
             int Tm = mtp_enabled ? std::min(T, std::max(0, L - 1 - s)) : 0;
 
@@ -2054,13 +2166,19 @@ struct Engine::Impl {
                 int32_t* sp = (int32_t*)b_ids_shift.contents;
                 for (int j = 0; j < Tm; j++) sp[j] = tokens[s + j + 1];
             }
+            if (need_mtp_bridge) {
+                ((int32_t*)b_mtp_fill_id.contents)[0] = tokens[s];
+            }
 
             Ctx ctx = make_ctx();
+            if (need_mtp_bridge) {
+                enc_mtp_cache_only(ctx, 1, s - 1, b_mtp_fill_id, 0, b_pending_mtp_hidden, 0);
+                need_mtp_bridge = false;
+            }
             int cur = 0;
             run_target_core(ctx, (uint32_t)T, s, false, cur, nullptr);
             enc_final_readout(ctx, (uint32_t)T, cur);
             if (!is_last) {
-                // Save last min(8, T) target hidden rows for tail logits spanning chunk boundary.
                 int m = std::min(8, T);
                 blit_copy(ctx, b_target_hidden, (NSUInteger)(T - m) * D * 2, b_tail_store, 0,
                           (NSUInteger)m * D * 2);
@@ -2068,7 +2186,7 @@ struct Engine::Impl {
                 int cur_rows = std::min(T, need_rows);
                 int prev_rows = need_rows - cur_rows;
                 if (prev_rows > 0) {
-                    int prev_T = std::min(chunk, L - T); // previous chunk size (== chunk when multi-chunk)
+                    int prev_T = std::min(chunk, L - T);
                     int prev_m = std::min(8, prev_T);
                     blit_copy(ctx, b_tail_store, (NSUInteger)(prev_m - prev_rows) * D * 2,
                               b_logit_inputs, 0, (NSUInteger)prev_rows * D * 2);
@@ -2079,26 +2197,43 @@ struct Engine::Impl {
                 enc_lm_head(ctx, (uint32_t)need_rows, b_logit_inputs, 0, b_logits_tail, 0);
             }
             if (mtp_enabled && Tm > 0) {
-                enc_mtp_cache_only(ctx, (uint32_t)Tm, s, b_ids_shift, 0, b_target_hidden, 0);
+                int Tm_safe = (!is_last && prefix_cache_enabled && (s + T == checkpoint_target))
+                                  ? std::max(0, T - 1)
+                                  : Tm;
+                if (Tm_safe > 0) {
+                    enc_mtp_cache_only(ctx, (uint32_t)Tm_safe, s, b_ids_shift, 0, b_target_hidden, 0);
+                }
+                if (Tm_safe < Tm) {
+                    blit_copy(ctx, b_target_hidden, (NSUInteger)(T - 1) * D * 2,
+                              b_pending_mtp_hidden, 0, (NSUInteger)D * 2);
+                    need_mtp_bridge = true;
+                }
             }
             ctx.end();
             static bool trace = (getenv("MACHONK_TRACE") != nullptr);
-        double t0 = 0.0;
-        if (trace) {
-            using namespace std::chrono;
-            t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
-        }
-        if (!finish_ctx(ctx, err)) return false;
-        if (trace) {
-            using namespace std::chrono;
-            double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
-            double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
-            fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
-                    seq_len, wall, gpu, wall - gpu);
-        }
+            double t0 = 0.0;
+            if (trace) {
+                using namespace std::chrono;
+                t0 = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+            }
+            if (!finish_ctx(ctx, err)) return false;
+            if (trace) {
+                using namespace std::chrono;
+                double wall = duration<double, std::milli>(steady_clock::now().time_since_epoch()).count() - t0;
+                double gpu = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1e3;
+                fprintf(stderr, "[trace] seq=%d wall=%.2fms gpu=%.2fms overhead=%.2fms\n",
+                        seq_len, wall, gpu, wall - gpu);
+            }
 
             seq_len += T;
-            if (mtp_enabled) mtp_seq_len = s + Tm;
+            if (mtp_enabled) mtp_seq_len = need_mtp_bridge ? (s + T - 1) : (s + Tm);
+            if (prefix_cache_enabled && !is_last && (seq_len % page_sz) == 0) {
+                int p_idx = seq_len / page_sz - 1;
+                if (p_idx >= 0 && p_idx < (int)page_hashes.size()) {
+                    const uint16_t* last_h = (const uint16_t*)b_target_hidden.contents + (size_t)(T - 1) * D;
+                    save_prefix_checkpoint(page_hashes[(size_t)p_idx], seq_len, mtp_enabled, last_h);
+                }
+            }
             if (is_last) {
                 saved_rows = need_rows;
                 last_logits_ptr = (const float*)b_logits_tail.contents + (size_t)(need_rows - 1) * V;
@@ -2106,6 +2241,7 @@ struct Engine::Impl {
                                       (size_t)(T - 1) * D;
                 std::memcpy(b_prev_hidden.contents, src, (size_t)D * 2);
             }
+            s += T;
         }
         return true;
     }
@@ -3240,6 +3376,17 @@ void Engine::reset() {
 
 void Engine::setMtpEnabled(bool enabled) {
     if (impl_) impl_->mtp_enabled = enabled && impl_->mc.mtp_n_layers > 0;
+}
+
+void Engine::setPrefixCacheEnabled(bool enabled) {
+    if (impl_) {
+        impl_->prefix_cache_enabled = enabled;
+        if (!enabled) impl_->prefix_checkpoints.clear();
+    }
+}
+
+int Engine::last_prefix_hit_tokens() const {
+    return impl_ ? impl_->last_prefix_hit : 0;
 }
 
 bool Engine::prefill(const std::vector<int32_t>& token_ids, std::string* err) {

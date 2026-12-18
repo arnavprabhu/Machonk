@@ -100,6 +100,7 @@ struct EngineConfig {
     int max_mtp = 6;
     int kv_page_size = 64;
     int prefill_logit_rows = 1; // rows of tail logits computed after prefill (1..8)
+    bool enable_prefix_cache = false;
     std::string metallib_path;
     std::string verify_layers_dir;
 };
@@ -126,6 +127,10 @@ public:
 
     // Resets all recurrent / KV / MTP caches to an empty sequence.
     void reset();
+
+    // Enables/disables page-hashed 64-token prefix KV + GDP state reuse across reset()+prefill().
+    void setPrefixCacheEnabled(bool enabled);
+    int last_prefix_hit_tokens() const;
 
     // Enables/disables MTP drafter prefill (populates the MTP layer's KV /
     // indexer caches over the prompt). Must be set before prefill().
