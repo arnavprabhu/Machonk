@@ -670,6 +670,7 @@ kernel void moe_group_sort(constant MoeExpertParams& p [[buffer(0)]],
 
 // Helper: decode 128x32 MXFP4 or MXFP3 weight tile into smB[128*32] int8 + sB[128] float.
 // 128 threads = 4 warps = 4 exact 32-row .mchk tiles! 1 thread = 1 full 32-weight row!
+// Uses 128-byte 2-weight sm_lut2_i8[64] for 2x faster MXFP3 unpacking!
 static inline void moe_decode_tile_128x32(device const uint8_t* blob,
                                           uint64_t data_off,
                                           uint64_t scale_off,
@@ -677,7 +678,7 @@ static inline void moe_decode_tile_128x32(device const uint8_t* blob,
                                           uint scale_flags,
                                           uint n0, uint N, uint kt, uint Ktiles,
                                           uint tid,
-                                          const thread int8_t (&lut)[8],
+                                          threadgroup const char2* sm_lut2_i8,
                                           float lut_scale,
                                           threadgroup int8_t* smB,
                                           threadgroup float* sB) {
@@ -719,23 +720,17 @@ static inline void moe_decode_tile_128x32(device const uint8_t* blob,
         #pragma clang loop unroll(full)
         for (uint q = 0u; q < 4u; ++q) {
             uint kk = q * 4u;
-            dst4[q] = char4(
-                lut[(((hi >> (kk + 0u)) & 1u) << 2u) | ((lo.x >> ((kk + 0u) * 2u)) & 3u)],
-                lut[(((hi >> (kk + 1u)) & 1u) << 2u) | ((lo.x >> ((kk + 1u) * 2u)) & 3u)],
-                lut[(((hi >> (kk + 2u)) & 1u) << 2u) | ((lo.x >> ((kk + 2u) * 2u)) & 3u)],
-                lut[(((hi >> (kk + 3u)) & 1u) << 2u) | ((lo.x >> ((kk + 3u) * 2u)) & 3u)]
-            );
+            char2 w01 = sm_lut2_i8[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+            char2 w23 = sm_lut2_i8[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+            dst4[q] = char4(w01, w23);
         }
         #pragma clang loop unroll(full)
         for (uint q = 0u; q < 4u; ++q) {
             uint kk = q * 4u;
             uint hk = 16u + kk;
-            dst4[4u + q] = char4(
-                lut[(((hi >> (hk + 0u)) & 1u) << 2u) | ((lo.y >> ((kk + 0u) * 2u)) & 3u)],
-                lut[(((hi >> (hk + 1u)) & 1u) << 2u) | ((lo.y >> ((kk + 1u) * 2u)) & 3u)],
-                lut[(((hi >> (hk + 2u)) & 1u) << 2u) | ((lo.y >> ((kk + 2u) * 2u)) & 3u)],
-                lut[(((hi >> (hk + 3u)) & 1u) << 2u) | ((lo.y >> ((kk + 3u) * 2u)) & 3u)]
-            );
+            char2 w01 = sm_lut2_i8[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+            char2 w23 = sm_lut2_i8[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+            dst4[4u + q] = char4(w01, w23);
         }
         sB[tid] = lut_scale * mchk_weight_scale(blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
     }
@@ -1066,7 +1061,10 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
 
 // ---------------------------------------------------------------------------
 // PURE DOUBLE-BUFFERED NAX 32x128x32 INT8xINT8 Grouped W1 (Prefill T > 8)
-// 1 warp = 1 exact 32-row .mchk tile, 1 barrier per K-tile, indirect dispatch!
+// FUSED epilogue: clamped_relu2 -> block-32 INT8 directly into tile-packed
+// [start*N + kt_out*m_cnt*32 + r*32 + lane] layout!
+// Zero FP16 intermediate roundtrip, zero separate quantize_act dispatch,
+// zero 4096-byte L1 set conflicts in W2!
 // Grid: (ceil(inter_dim/128), num_tiles, 1), threads = 128
 // ---------------------------------------------------------------------------
 kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
@@ -1076,7 +1074,8 @@ kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
                                    device const uint32_t* sorted_tok_idx [[buffer(4)]],
                                    device const MchkExpertEntry* table [[buffer(5)]],
                                    device const uint8_t* w1_blob [[buffer(6)]],
-                                   device half* inter_grouped [[buffer(7)]],
+                                   device int8_t* inter_i8 [[buffer(7)]],
+                                   device float* inter_sc [[buffer(8)]],
                                    uint2 tgid [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     uint4 tile_info = tiles[tgid.y];
@@ -1088,6 +1087,7 @@ kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
     uint N = p.inter_dim;
     uint n0 = tgid.x * 128u;
     uint Ktiles = (K + 31u) / 32u;
+    uint Ntiles32 = N >> 5u;
     uint scale_flags = p.pad0;
 
     MchkExpertEntry entry = table[e];
@@ -1095,17 +1095,19 @@ kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
     uint64_t data_off = entry.w1_data_offset;
     uint64_t scale_off = entry.w1_scale_offset;
 
-    int8_t lut_local[8];
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 8u; ++i) lut_local[i] = p.w1_lut[i];
-
     threadgroup int8_t smA[2][32 * 32];
     threadgroup int8_t smB[2][128 * 32];
     threadgroup float sA[2][32];
     threadgroup float sB[2][128];
     threadgroup uint sm_tok[32];
+    threadgroup char2 sm_lut2_i8[64];
 
     if (tid < m_cnt) sm_tok[tid] = sorted_tok_idx[start + tid];
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2_i8[tid] = char2(p.w1_lut[c0], p.w1_lut[c1]);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr auto desc = matmul2d_descriptor(32, 128, 32, false, true, false,
@@ -1141,7 +1143,7 @@ kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
             if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
         }
         moe_decode_tile_128x32(w1_blob, data_off, scale_off, dtype, scale_flags,
-                               n0, N, kt, Ktiles, tid, lut_local, p.w1_lut_scale,
+                               n0, N, kt, Ktiles, tid, sm_lut2_i8, p.w1_lut_scale,
                                smB[buf], sB[buf]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1157,23 +1159,46 @@ kernel void moe_grouped_w1_act_nax(constant MoeExpertParams& p [[buffer(0)]],
         }
     }
 
+    // Reuse smB[2][4096] (8 KB) as half sm_out[32][128] (8 KB) -> ZERO extra threadgroup memory!
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half* sm_out = reinterpret_cast<threadgroup half*>(&smB[0][0]);
     #pragma clang loop unroll(full)
     for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) {
             auto idx = cT.get_multidimensional_index(i);
             uint row_m = uint(idx[1]);
-            uint gn = n0 + uint(idx[0]);
-            if (row_m < m_cnt && gn < N) {
-                inter_grouped[uint64_t(start + row_m) * N + gn] =
-                    half(mchk_clamped_relu2(acc[i], p.clamp_scale));
+            uint col_n = uint(idx[0]);
+            if (row_m < m_cnt && (n0 + col_n) < N) {
+                sm_out[row_m * 128u + col_n] = half(mchk_clamped_relu2(acc[i], p.clamp_scale));
             }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4 warps quantize the 4 contiguous 32-element K-blocks into tile-packed INT8!
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint kt_out = (n0 >> 5u) + warp;
+    if (kt_out < Ntiles32) {
+        uint64_t dst_q_base = uint64_t(start) * uint64_t(N)
+                            + uint64_t(kt_out) * uint64_t(m_cnt) * 32ull;
+        uint64_t dst_s_base = uint64_t(start) * uint64_t(Ntiles32)
+                            + uint64_t(kt_out) * uint64_t(m_cnt);
+        for (uint r = 0u; r < m_cnt; ++r) {
+            float v = float(sm_out[r * 128u + warp * 32u + lane]);
+            float amax = simd_max(fabs(v));
+            float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int8_t q = int8_t(clamp(int(rint(v * inv)), -127, 127));
+            inter_i8[dst_q_base + uint64_t(r) * 32ull + uint64_t(lane)] = q;
+            if (lane == 0u) inter_sc[dst_s_base + uint64_t(r)] = sc;
         }
     }
 }
 
 // ---------------------------------------------------------------------------
 // PURE DOUBLE-BUFFERED NAX 32x128x32 INT8xINT8 Grouped W2 (Prefill T > 8)
-// 1 warp = 1 exact 32-row .mchk tile, 1 barrier per K-tile, indirect dispatch!
+// Reads tile-packed [start*K + kt*m_cnt*32 + lm*32] -> 100% coalesced, 0 set conflicts!
 // Grid: (ceil(latent_dim/128), num_tiles, 1), threads = 128
 // ---------------------------------------------------------------------------
 kernel void moe_grouped_w2_nax(constant MoeExpertParams& p [[buffer(0)]],
@@ -1203,20 +1228,22 @@ kernel void moe_grouped_w2_nax(constant MoeExpertParams& p [[buffer(0)]],
     uint64_t data_off = entry.w2_data_offset;
     uint64_t scale_off = entry.w2_scale_offset;
 
-    int8_t lut_local[8];
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 8u; ++i) lut_local[i] = p.w2_lut[i];
-
     threadgroup int8_t smA[2][32 * 32];
     threadgroup int8_t smB[2][128 * 32];
     threadgroup float sA[2][32];
     threadgroup float sB[2][128];
     threadgroup uint sm_slot[32];
     threadgroup float sm_wt[32];
+    threadgroup char2 sm_lut2_i8[64];
 
     if (tid < m_cnt) {
         sm_slot[tid] = sorted_slot_idx[start + tid];
         sm_wt[tid] = sorted_weights[start + tid];
+    }
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2_i8[tid] = char2(p.w2_lut[c0], p.w2_lut[c1]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1239,21 +1266,24 @@ kernel void moe_grouped_w2_nax(constant MoeExpertParams& p [[buffer(0)]],
 
     uint lm = tid >> 2u;
     uint kc = (tid & 3u) * 8u;
-    uint my_g = start + lm;
+    uint64_t tile_q_base = uint64_t(start) * uint64_t(K);
+    uint64_t tile_s_base = uint64_t(start) * uint64_t(Ktiles);
 
     for (uint kt = 0u; kt < Ktiles; ++kt) {
         uint buf = kt & 1u;
         if (lm < m_cnt) {
             uint2 av = *reinterpret_cast<device const uint2*>(
-                inter_grouped_i8 + uint64_t(my_g) * K + kt * 32u + kc);
+                inter_grouped_i8 + tile_q_base + (uint64_t(kt) * uint64_t(m_cnt) + uint64_t(lm)) * 32ull + kc);
             *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = av;
-            if ((tid & 3u) == 0u) sA[buf][lm] = inter_grouped_sc[uint64_t(my_g) * Ktiles + kt];
+            if ((tid & 3u) == 0u) {
+                sA[buf][lm] = inter_grouped_sc[tile_s_base + uint64_t(kt) * uint64_t(m_cnt) + uint64_t(lm)];
+            }
         } else {
             *reinterpret_cast<threadgroup uint2*>(smA[buf] + lm * 32u + kc) = uint2(0u);
             if ((tid & 3u) == 0u) sA[buf][lm] = 0.0f;
         }
         moe_decode_tile_128x32(w2_blob, data_off, scale_off, dtype, scale_flags,
-                               n0, N, kt, Ktiles, tid, lut_local, p.w2_lut_scale,
+                               n0, N, kt, Ktiles, tid, sm_lut2_i8, p.w2_lut_scale,
                                smB[buf], sB[buf]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -1303,33 +1303,24 @@ struct Engine::Impl {
                 qp.K = moe_latent;
                 set_params(e, qp);
                 bind(e, b_latent, 0, 1);
-                bind(e, b_moe_act_i8, 0, 2);
-                bind(e, b_moe_act_sc, 0, 3);
+                bind(e, b_lin_act_i8, 0, 2);
+                bind(e, b_lin_act_sc, 0, 3);
                 dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
 
                 set_pipe(ctx, "moe_grouped_w1_act_nax");
                 e = ctx.compute();
                 set_params(e, ep);
-                bind(e, b_moe_act_i8, 0, 1);
-                bind(e, b_moe_act_sc, 0, 2);
+                bind(e, b_lin_act_i8, 0, 1);
+                bind(e, b_lin_act_sc, 0, 2);
                 bind(e, b_moe_tiles, 0, 3);
                 bind(e, b_moe_sorted_tok, 0, 4);
                 bind(e, tbuf, toff, 5);
                 bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 6);
-                bind(e, b_expert_inter, 0, 7);
+                bind(e, b_moe_act_i8, 0, 7);
+                bind(e, b_moe_act_sc, 0, 8);
                 [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
                                      indirectBufferOffset:0
                                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                set_pipe(ctx, "quantize_act_int8_blk32_f32");
-                e = ctx.compute();
-                qp.M = T * moe_K;
-                qp.K = moe_inter;
-                set_params(e, qp);
-                bind(e, b_expert_inter, 0, 1);
-                bind(e, b_moe_act_i8, 0, 2);
-                bind(e, b_moe_act_sc, 0, 3);
-                dispatch(e, ceil_div((T * moe_K) * ceil_div(moe_inter, 32), 4), 1, 1, 128);
 
                 MoeExpertParams ep2 = ep;
                 ep2.pad0 = mw.w2_blob->flags;
@@ -2663,16 +2654,16 @@ struct Engine::Impl {
                                     e = ctx.compute();
                                     GemmParams qp{}; qp.M = T; qp.K = moe_latent;
                                     set_params(e, qp);
-                                    bind(e, b_latent, 0, 1); bind(e, b_moe_act_i8, 0, 2); bind(e, b_moe_act_sc, 0, 3);
+                                    bind(e, b_latent, 0, 1); bind(e, b_lin_act_i8, 0, 2); bind(e, b_lin_act_sc, 0, 3);
                                     dispatch(e, ceil_div(T * ceil_div(moe_latent, 32), 4), 1, 1, 128);
 
                                     set_pipe(ctx, "moe_grouped_w1_act_nax");
                                     e = ctx.compute();
                                     set_params(e, ep);
-                                    bind(e, b_moe_act_i8, 0, 1); bind(e, b_moe_act_sc, 0, 2);
+                                    bind(e, b_lin_act_i8, 0, 1); bind(e, b_lin_act_sc, 0, 2);
                                     bind(e, b_moe_tiles, 0, 3); bind(e, b_moe_sorted_tok, 0, 4);
                                     bind(e, tbuf, toff, 5); bind(e, model->slab_buffer(mw.w1_blob->slab_id), 0, 6);
-                                    bind(e, b_expert_inter, 0, 7);
+                                    bind(e, b_moe_act_i8, 0, 7); bind(e, b_moe_act_sc, 0, 8);
                                     [e dispatchThreadgroupsWithIndirectBuffer:b_moe_indirect_w1
                                                          indirectBufferOffset:0
                                                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -2693,15 +2684,8 @@ struct Engine::Impl {
                                                          indirectBufferOffset:0
                                                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                                 } else {
-                                    set_pipe(ctx, "quantize_act_int8_blk32_f32");
-                                    auto e = ctx.compute();
-                                    GemmParams qp{}; qp.M = T * moe_K; qp.K = moe_inter;
-                                    set_params(e, qp);
-                                    bind(e, b_expert_inter, 0, 1); bind(e, b_moe_act_i8, 0, 2); bind(e, b_moe_act_sc, 0, 3);
-                                    dispatch(e, ceil_div(T * moe_K * ceil_div(moe_inter, 32), 4), 1, 1, 128);
-
                                     set_pipe(ctx, "moe_grouped_w2_nax");
-                                    e = ctx.compute();
+                                    auto e = ctx.compute();
                                     set_params(e, ep2);
                                     bind(e, b_moe_act_i8, 0, 1); bind(e, b_moe_act_sc, 0, 2);
                                     bind(e, b_moe_tiles, 0, 3); bind(e, b_moe_sorted_slot, 0, 4); bind(e, b_moe_sorted_wt, 0, 5);
