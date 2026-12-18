@@ -217,3 +217,41 @@
 
 </details>
 
+| 2026-12-18 10:28 UTC | 1392.34 | 1256.93 | 1159.82 | n/a | 44.13 | 80.03 | 2.667 | 3.284658e-02 | 89.320% | 90.62% | 44.950 | 45.73 | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 10:28 UTC
+- Prefill lengths requested: 512,4096,32768; decode steps: 32; decode context: 512; MTP K: 3
+  - Prefill 512: 1392.337 tok/s (367.73 ms), peak GPU 45.73 GiB
+  - Prefill 4096: 1256.934 tok/s (3258.72 ms), peak GPU 45.73 GiB
+  - Prefill 32768: 1159.815 tok/s (28252.78 ms), peak GPU 45.73 GiB
+- Decode raw M=1: 44.134 tok/s, 22.658 ms/token, 32 steps, context 512
+- Decode MTP K=3: 80.033 tok/s, 33.320 ms/round, 32 tokens in 12 rounds, mean accepted tokens/step=2.6667, mean accepted drafts=1.6667, context 512
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.284658e-02, max=3.298906e-01, top-1% (k=2621) agreement=0.893200, top-1 exact match=0.906250
+- Peak wired GPU memory: 49,102,783,640 bytes (45.73 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+
+| 2026-12-18 10:31 UTC | 1420.06 | 1781.43 | 1554.18 | n/a | 44.03 | 79.99 | 2.667 | 3.443095e-02 | 89.157% | 90.62% | 44.950 | 45.73 | ok |
+
+<details><summary>Details</summary>
+
+- Model: `models/nemochonk-95b.mchk` (44,949,651,456 bytes, 44.9497 GB)
+- Date: 2026-12-18 10:31 UTC
+- Prefill lengths requested: 512,4096,32768; decode steps: 32; decode context: 512; MTP K: 3
+  - Prefill 512: 1420.058 tok/s (360.55 ms), peak GPU 45.73 GiB
+  - Prefill 4096: 1781.435 tok/s (2299.27 ms), peak GPU 45.73 GiB
+  - Prefill 32768: 1554.178 tok/s (21083.82 ms), peak GPU 45.73 GiB
+- Decode raw M=1: 44.031 tok/s, 22.711 ms/token, 32 steps, context 512
+- Decode MTP K=3: 79.987 tok/s, 33.339 ms/round, 32 tokens in 12 rounds, mean accepted tokens/step=2.6667, mean accepted drafts=1.6667, context 512
+- Logits: 64 prompts, vocab 262144, KL(FP64) mean=3.443095e-02, max=3.339650e-01, top-1% (k=2621) agreement=0.891567, top-1 exact match=0.906250
+- Peak wired GPU memory: 49,103,717,504 bytes (45.73 GiB) [limit < 60 GB]
+- Serialized weight footprint: 44,949,651,456 bytes (44.9497 GB) [cap <= 45.0 GB]
+- Status: ok
+
+</details>
+

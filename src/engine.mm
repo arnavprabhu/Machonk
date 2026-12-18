@@ -283,10 +283,13 @@ struct Engine::Impl {
     struct DsaState {
         int block = -1;
         bool is_mtp = false;
-        id<MTLBuffer> k_cache = nil;     // fp16 [MAX_SEQ][dsa_d]
-        id<MTLBuffer> v_cache = nil;     // fp16 [MAX_SEQ][dsa_d]
+        id<MTLBuffer> k_cache = nil;     // int8 [MAX_SEQ][256] (or fp16 if !use_int8_kv)
+        id<MTLBuffer> v_cache = nil;     // int8 [MAX_SEQ][256] (or fp16 if !use_int8_kv)
+        id<MTLBuffer> k_scales = nil;    // fp16 [MAX_SEQ][8] (when use_int8_kv)
+        id<MTLBuffer> v_scales = nil;    // fp16 [MAX_SEQ][8] (when use_int8_kv)
         id<MTLBuffer> k_idx_cache = nil; // fp16 [MAX_SEQ][dsa_didx]
     };
+    bool use_int8_kv = false;
     std::vector<GdpState> gdp_states;
     std::vector<DsaState> dsa_states;
     std::vector<int> block_to_gdp;
@@ -1039,8 +1042,6 @@ struct Engine::Impl {
         WRef wqkv = make_wref(dw.wqkv);
         enc_linear(ctx, x_in, 0, T, D, wqkv, b_dsa_qkv, 0, false);
         {
-            set_pipe(ctx, "dsa_kv_write_f16");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
             DsaAttnParams p{};
             p.T = T;
             p.seq_offset = (uint32_t)seq_offset;
@@ -1052,12 +1053,27 @@ struct Engine::Impl {
             p.use_sparse = 0;
             p.scale = scale;
             p.pad0 = dsa_wqkv_dim;
-            set_params(e, p);
-            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d) * 2, 1);
-            bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d + dsa_d) * 2, 2);
-            bind(e, ds.k_cache, 0, 3);
-            bind(e, ds.v_cache, 0, 4);
-            dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
+            if (use_int8_kv) {
+                set_pipe(ctx, "dsa_kv_write_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d) * 2, 1);
+                bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d + dsa_d) * 2, 2);
+                bind(e, ds.k_cache, 0, 3);
+                bind(e, ds.v_cache, 0, 4);
+                bind(e, ds.k_scales, 0, 5);
+                bind(e, ds.v_scales, 0, 6);
+                dispatch(e, T, 1, 1, 256);
+            } else {
+                set_pipe(ctx, "dsa_kv_write_f16");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d) * 2, 1);
+                bind(e, b_dsa_qkv, (NSUInteger)(dsa_H * dsa_d + dsa_d) * 2, 2);
+                bind(e, ds.k_cache, 0, 3);
+                bind(e, ds.v_cache, 0, 4);
+                dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
+            }
         }
 
         // Always populate indexer K cache; only run Q/weights/topk when total_len > topk!
@@ -1151,26 +1167,66 @@ struct Engine::Impl {
             if (T <= 8 && total_len >= 128 && dsa_d == 256) {
                 const uint32_t NS = 16;
                 p.pad1 = NS;
-                set_pipe(ctx, "dsa_mqa_decode_splitk");
-                id<MTLComputeCommandEncoder> e = ctx.compute();
-                set_params(e, p);
-                bind(e, b_dsa_qkv, 0, 1);
-                bind(e, ds.k_cache, 0, 2);
-                bind(e, ds.v_cache, 0, 3);
-                bind(e, b_dsa_topk, 0, 4);
-                bind(e, b_dsa_split_out, 0, 5);
-                bind(e, b_dsa_split_m, 0, 6);
-                bind(e, b_dsa_split_l, 0, 7);
-                dispatch(e, dsa_H, NS, T, 32);
+                if (use_int8_kv) {
+                    set_pipe(ctx, "dsa_mqa_decode_splitk_i8");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, p);
+                    bind(e, b_dsa_qkv, 0, 1);
+                    bind(e, ds.k_cache, 0, 2);
+                    bind(e, ds.v_cache, 0, 3);
+                    bind(e, ds.k_scales, 0, 4);
+                    bind(e, ds.v_scales, 0, 5);
+                    bind(e, b_dsa_topk, 0, 6);
+                    bind(e, b_dsa_split_out, 0, 7);
+                    bind(e, b_dsa_split_m, 0, 8);
+                    bind(e, b_dsa_split_l, 0, 9);
+                    dispatch(e, dsa_H, NS, T, 32);
+                } else {
+                    set_pipe(ctx, "dsa_mqa_decode_splitk");
+                    id<MTLComputeCommandEncoder> e = ctx.compute();
+                    set_params(e, p);
+                    bind(e, b_dsa_qkv, 0, 1);
+                    bind(e, ds.k_cache, 0, 2);
+                    bind(e, ds.v_cache, 0, 3);
+                    bind(e, b_dsa_topk, 0, 4);
+                    bind(e, b_dsa_split_out, 0, 5);
+                    bind(e, b_dsa_split_m, 0, 6);
+                    bind(e, b_dsa_split_l, 0, 7);
+                    dispatch(e, dsa_H, NS, T, 32);
+                }
 
                 set_pipe(ctx, "dsa_mqa_decode_combine");
-                e = ctx.compute();
+                id<MTLComputeCommandEncoder> e = ctx.compute();
                 set_params(e, p);
                 bind(e, b_dsa_split_out, 0, 1);
                 bind(e, b_dsa_split_m, 0, 2);
                 bind(e, b_dsa_split_l, 0, 3);
                 bind(e, b_dsa_attn_out, 0, 4);
                 dispatch(e, dsa_H, T, 1, 32);
+            } else if (use_int8_kv && T > 8 && dsa_H == 16 && dsa_d == 256) {
+                set_pipe(ctx, "dsa_sparse_mqa_nax_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, ds.k_scales, 0, 4);
+                bind(e, ds.v_scales, 0, 5);
+                bind(e, b_dsa_topk, 0, 6);
+                bind(e, b_dsa_attn_out, 0, 7);
+                dispatch(e, T, 1, 1, 128);
+            } else if (use_int8_kv) {
+                set_pipe(ctx, "dsa_sparse_mqa_fwd_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_dsa_qkv, 0, 1);
+                bind(e, ds.k_cache, 0, 2);
+                bind(e, ds.v_cache, 0, 3);
+                bind(e, ds.k_scales, 0, 4);
+                bind(e, ds.v_scales, 0, 5);
+                bind(e, b_dsa_topk, 0, 6);
+                bind(e, b_dsa_attn_out, 0, 7);
+                dispatch(e, ceil_div(dsa_H, 4), T, 1, 128);
             } else {
                 set_pipe(ctx, "dsa_sparse_mqa_fwd");
                 id<MTLComputeCommandEncoder> e = ctx.compute();
@@ -1197,8 +1253,6 @@ struct Engine::Impl {
         WRef wv_w = make_wref_slice(dw.wqkv, dsa_H * dsa_d + dsa_d, dsa_d);
         enc_linear(ctx, x_in, 0, T, D, wv_w, b_v_tmp, 0, false);
         {
-            set_pipe(ctx, "dsa_kv_write_f16");
-            id<MTLComputeCommandEncoder> e = ctx.compute();
             DsaAttnParams p{};
             p.T = T;
             p.seq_offset = (uint32_t)seq_offset;
@@ -1210,12 +1264,27 @@ struct Engine::Impl {
             p.use_sparse = 0;
             p.scale = 1.0f / std::sqrt((float)dsa_d);
             p.pad0 = 0;
-            set_params(e, p);
-            bind(e, b_k_tmp, 0, 1);
-            bind(e, b_v_tmp, 0, 2);
-            bind(e, ds.k_cache, 0, 3);
-            bind(e, ds.v_cache, 0, 4);
-            dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
+            if (use_int8_kv) {
+                set_pipe(ctx, "dsa_kv_write_i8");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_k_tmp, 0, 1);
+                bind(e, b_v_tmp, 0, 2);
+                bind(e, ds.k_cache, 0, 3);
+                bind(e, ds.v_cache, 0, 4);
+                bind(e, ds.k_scales, 0, 5);
+                bind(e, ds.v_scales, 0, 6);
+                dispatch(e, T, 1, 1, 256);
+            } else {
+                set_pipe(ctx, "dsa_kv_write_f16");
+                id<MTLComputeCommandEncoder> e = ctx.compute();
+                set_params(e, p);
+                bind(e, b_k_tmp, 0, 1);
+                bind(e, b_v_tmp, 0, 2);
+                bind(e, ds.k_cache, 0, 3);
+                bind(e, ds.v_cache, 0, 4);
+                dispatch(e, ceil_div(T * dsa_d, 256), 1, 1, 256);
+            }
         }
         WRef wk = make_wref(dw.wk);
         enc_linear(ctx, x_in, 0, T, D, wk, b_dsa_k_idx, 0, false);
@@ -1739,11 +1808,11 @@ struct Engine::Impl {
             "lm_head_int8_blk32_f32", "gdp_causal_conv1d_silu",
             "gdp_causal_conv1d_silu_prefill", "gdp_conv_state_save",
             "gdp_prep_norms", "gdp_recurrent_update", "gdp_recurrent_update_fast",
-            "gdp_gated_rms_norm", "dsa_kv_write_f16",
+            "gdp_gated_rms_norm", "dsa_kv_write_f16", "dsa_kv_write_i8",
             "dsa_indexer_k_norm_write", "dsa_indexer_topk",
             "dsa_indexer_scores_nax", "dsa_indexer_scores_smallm", "dsa_indexer_radix_topk",
-            "dsa_sparse_mqa_fwd",
-            "dsa_mqa_decode_splitk", "dsa_mqa_decode_combine",
+            "dsa_sparse_mqa_fwd", "dsa_sparse_mqa_fwd_i8", "dsa_sparse_mqa_nax_i8",
+            "dsa_mqa_decode_splitk", "dsa_mqa_decode_splitk_i8", "dsa_mqa_decode_combine",
             "moe_router_topk", "moe_group_sort", "moe_experts_w1_act", "moe_grouped_w1_simt",
             "moe_grouped_w1_act_nax", "moe_experts_w2_slot", "moe_experts_w2_sum",
             "moe_grouped_w2_simt", "moe_grouped_w2_nax", "moe_experts_w2_reduce"
@@ -1863,6 +1932,7 @@ struct Engine::Impl {
         // Per-layer GDP states + DSA caches.
         block_to_gdp.assign(blocks.size(), -1);
         block_to_dsa.assign(blocks.size(), -1);
+        use_int8_kv = (dsa_d == 256 && getenv("MACHONK_KV_FP16") == nullptr);
         state_bytes = 0;
         kv_cache_bytes = 0;
         for (size_t b = 0; b < blocks.size(); b++) {
@@ -1884,8 +1954,16 @@ struct Engine::Impl {
                 DsaState ds;
                 ds.block = (int)b;
                 ds.is_mtp = false;
-                ds.k_cache = new_buf("dsa.k_cache", (size_t)MAX_SEQ * dsa_d * half);
-                ds.v_cache = new_buf("dsa.v_cache", (size_t)MAX_SEQ * dsa_d * half);
+                if (use_int8_kv) {
+                    ds.k_cache = new_buf("dsa.k_cache_i8", (size_t)MAX_SEQ * dsa_d);
+                    ds.v_cache = new_buf("dsa.v_cache_i8", (size_t)MAX_SEQ * dsa_d);
+                    ds.k_scales = new_buf("dsa.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                    ds.v_scales = new_buf("dsa.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                    kv_cache_bytes += ds.k_scales.length + ds.v_scales.length;
+                } else {
+                    ds.k_cache = new_buf("dsa.k_cache", (size_t)MAX_SEQ * dsa_d * half);
+                    ds.v_cache = new_buf("dsa.v_cache", (size_t)MAX_SEQ * dsa_d * half);
+                }
                 ds.k_idx_cache = new_buf("dsa.k_idx_cache", (size_t)MAX_SEQ * dsa_didx * half);
                 block_to_dsa[b] = (int)dsa_states.size();
                 kv_cache_bytes += ds.k_cache.length + ds.v_cache.length + ds.k_idx_cache.length;
@@ -1896,8 +1974,16 @@ struct Engine::Impl {
             DsaState ds;
             ds.block = -1;
             ds.is_mtp = true;
-            ds.k_cache = new_buf("mtp.k_cache", (size_t)MAX_SEQ * dsa_d * half);
-            ds.v_cache = new_buf("mtp.v_cache", (size_t)MAX_SEQ * dsa_d * half);
+            if (use_int8_kv) {
+                ds.k_cache = new_buf("mtp.k_cache_i8", (size_t)MAX_SEQ * dsa_d);
+                ds.v_cache = new_buf("mtp.v_cache_i8", (size_t)MAX_SEQ * dsa_d);
+                ds.k_scales = new_buf("mtp.k_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                ds.v_scales = new_buf("mtp.v_scales", (size_t)MAX_SEQ * (dsa_d / 32) * half);
+                kv_cache_bytes += ds.k_scales.length + ds.v_scales.length;
+            } else {
+                ds.k_cache = new_buf("mtp.k_cache", (size_t)MAX_SEQ * dsa_d * half);
+                ds.v_cache = new_buf("mtp.v_cache", (size_t)MAX_SEQ * dsa_d * half);
+            }
             ds.k_idx_cache = new_buf("mtp.k_idx_cache", (size_t)MAX_SEQ * dsa_didx * half);
             mtp_dsa_index = (int)dsa_states.size();
             kv_cache_bytes += ds.k_cache.length + ds.v_cache.length + ds.k_idx_cache.length;
