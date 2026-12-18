@@ -113,58 +113,78 @@ kernel void wide_residual_step(constant WideResidualParams& p [[buffer(0)]],
                                device half* out2 [[buffer(12)]],
                                uint t [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint kMaxD = 3072u;
-    threadgroup float sm_mix1[kMaxD];
-    threadgroup float sm_mix2[kMaxD];
+    constexpr uint kMaxPerThr = 12u; // supports D <= 3072 in registers (0 KB smem!)
     threadgroup float sm_factors[16];
     threadgroup float sm_red[8];
 
     if (t >= p.T) return;
     uint D = p.D;
     uint S = min(p.num_streams, 3u);
-    if (D > kMaxD) return; // unsupported; documented D <= 3072
+    if (D > kMaxPerThr * 256u) return;
 
-    // factors: [0..2]=write, [3..5]=retention, [6..8]=read1, [9..11]=read2
-    if (tid == 0u) {
-        for (uint s = 0u; s < S; ++s) {
-            float w = (p.do_write != 0u) ? (2.0f * mchk_sigmoid(write_logit[s])) : 0.0f;
-            float r = 1.0f - p.max_forget * mchk_sigmoid(-retention_logit[s]);
-            sm_factors[s] = w;
-            sm_factors[3u + s] = r;
-            sm_factors[6u + s] = mchk_sigmoid(read_logit1[s]);
-            sm_factors[9u + s] = (p.do_read2 != 0u) ? mchk_sigmoid(read_logit2[s]) : 0.0f;
-        }
+    if (tid < S) {
+        float w = (p.do_write != 0u) ? (2.0f * mchk_sigmoid(write_logit[tid])) : 0.0f;
+        float r = 1.0f - p.max_forget * mchk_sigmoid(-retention_logit[tid]);
+        sm_factors[tid] = w;
+        sm_factors[3u + tid] = r;
+        sm_factors[6u + tid] = mchk_sigmoid(read_logit1[tid]);
+        sm_factors[9u + tid] = (p.do_read2 != 0u) ? mchk_sigmoid(read_logit2[tid]) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool do_write = (p.do_write != 0u);
     bool do_read2 = (p.do_read2 != 0u);
+    float w0 = sm_factors[0], w1 = sm_factors[1], w2 = sm_factors[2];
+    float r0 = sm_factors[3], r1 = sm_factors[4], r2 = sm_factors[5];
+    float a0 = sm_factors[6], a1 = sm_factors[7], a2 = sm_factors[8];
+    float b0 = sm_factors[9], b1 = sm_factors[10], b2 = sm_factors[11];
 
+    float m1[kMaxPerThr];
+    float m2[kMaxPerThr];
     float sq1 = 0.0f;
     float sq2 = 0.0f;
-    for (uint d = tid; d < D; d += 256u) {
-        float upd = 0.0f;
-        if (do_write) {
-            uint64_t off = uint64_t(t) * uint64_t(D) + uint64_t(d);
-            upd = float(update[off]) + float(extra_update[off]);
-        }
-        float mix1 = 0.0f;
-        float mix2 = 0.0f;
-        for (uint s = 0u; s < S; ++s) {
-            uint64_t off = (uint64_t(t) * uint64_t(S) + uint64_t(s)) * uint64_t(D) + uint64_t(d);
-            float x = float(streams_in[off]);
-            if (do_write) {
-                x = fma(upd, sm_factors[s], x * sm_factors[3u + s]);
-                streams_out[off] = half(x);
+    uint64_t tD = uint64_t(t) * uint64_t(D);
+    uint64_t tSD = uint64_t(t) * uint64_t(S) * uint64_t(D);
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < kMaxPerThr; ++i) {
+        uint d = tid + i * 256u;
+        if (d < D) {
+            float upd = do_write ? (float(update[tD + d]) + float(extra_update[tD + d])) : 0.0f;
+            float mix1 = 0.0f;
+            float mix2 = 0.0f;
+            if (S == 3u) {
+                float x0 = float(streams_in[tSD + 0ull * D + d]);
+                float x1 = float(streams_in[tSD + 1ull * D + d]);
+                float x2 = float(streams_in[tSD + 2ull * D + d]);
+                if (do_write) {
+                    x0 = fma(upd, w0, x0 * r0);
+                    x1 = fma(upd, w1, x1 * r1);
+                    x2 = fma(upd, w2, x2 * r2);
+                    streams_out[tSD + 0ull * D + d] = half(x0);
+                    streams_out[tSD + 1ull * D + d] = half(x1);
+                    streams_out[tSD + 2ull * D + d] = half(x2);
+                }
+                mix1 = fma(a2, x2, fma(a1, x1, a0 * x0));
+                if (do_read2) mix2 = fma(b2, x2, fma(b1, x1, b0 * x0));
+            } else {
+                for (uint s = 0u; s < S; ++s) {
+                    uint64_t off = tSD + uint64_t(s) * D + d;
+                    float x = float(streams_in[off]);
+                    if (do_write) {
+                        x = fma(upd, sm_factors[s], x * sm_factors[3u + s]);
+                        streams_out[off] = half(x);
+                    }
+                    mix1 = fma(sm_factors[6u + s], x, mix1);
+                    if (do_read2) mix2 = fma(sm_factors[9u + s], x, mix2);
+                }
             }
-            mix1 = fma(sm_factors[6u + s], x, mix1);
-            if (do_read2) mix2 = fma(sm_factors[9u + s], x, mix2);
-        }
-        sm_mix1[d] = mix1;
-        sq1 = fma(mix1, mix1, sq1);
-        if (do_read2) {
-            sm_mix2[d] = mix2;
-            sq2 = fma(mix2, mix2, sq2);
+            m1[i] = mix1;
+            sq1 = fma(mix1, mix1, sq1);
+            if (do_read2) {
+                m2[i] = mix2;
+                sq2 = fma(mix2, mix2, sq2);
+            }
         }
     }
 
@@ -176,11 +196,14 @@ kernel void wide_residual_step(constant WideResidualParams& p [[buffer(0)]],
         inv2 = rsqrt(total2 / float(D) + p.eps);
     }
 
-    for (uint d = tid; d < D; d += 256u) {
-        uint64_t off = uint64_t(t) * uint64_t(D) + uint64_t(d);
-        out1[off] = half(sm_mix1[d] * inv1 * norm_w1[d]);
-        if (do_read2) {
-            out2[off] = half(sm_mix2[d] * inv2 * norm_w2[d]);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < kMaxPerThr; ++i) {
+        uint d = tid + i * 256u;
+        if (d < D) {
+            out1[tD + d] = half(m1[i] * inv1 * norm_w1[d]);
+            if (do_read2) {
+                out2[tD + d] = half(m2[i] * inv2 * norm_w2[d]);
+            }
         }
     }
 }
@@ -408,5 +431,94 @@ kernel void quantize_act_int8_blk32_f32(constant GemmParams& p [[buffer(0)]],
     }
     if (lane == 0u) {
         scales[row * uint64_t(Kblocks) + kb] = scale;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2-Stage Parallel On-GPU Argmax over [M, N] FP32 logits (deterministic low-id tie-break)
+// Stage 1: Grid (num_blocks=256, M, 1), threads = 256 -> writes part_val[M,256], part_idx[M,256]
+// Stage 2: Grid (1, M, 1), threads = 256 -> writes out_ids[M] int32_t
+// Uses GemmParams: M = rows, N = vocab_len (<= row_stride K; if K==0, stride=N)
+// ---------------------------------------------------------------------------
+kernel void argmax_f32_stage1(constant GemmParams& p [[buffer(0)]],
+                              device const float* logits [[buffer(1)]],
+                              device float* part_val [[buffer(2)]],
+                              device int32_t* part_idx [[buffer(3)]],
+                              uint2 tgid [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    uint m = tgid.y;
+    uint blk = tgid.x;
+    uint N = p.N;
+    uint stride = (p.K != 0u) ? p.K : N;
+    if (m >= p.M) return;
+
+    device const float* row = logits + uint64_t(m) * uint64_t(stride);
+    uint num_blks = 256u;
+    uint step = num_blks * 256u;
+    float bv = -INFINITY;
+    int32_t bi = 0;
+    for (uint i = blk * 256u + tid; i < N; i += step) {
+        float v = row[i];
+        if (v > bv || (v == bv && int32_t(i) < bi)) {
+            bv = v;
+            bi = int32_t(i);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_xor(bv, off);
+        int32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    threadgroup float sm_v[8];
+    threadgroup int32_t sm_i[8];
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    if (lane == 0u) { sm_v[warp] = bv; sm_i[warp] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float mv = sm_v[0];
+        int32_t mi = sm_i[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            if (sm_v[w] > mv || (sm_v[w] == mv && sm_i[w] < mi)) {
+                mv = sm_v[w]; mi = sm_i[w];
+            }
+        }
+        part_val[uint64_t(m) * 256ull + blk] = mv;
+        part_idx[uint64_t(m) * 256ull + blk] = mi;
+    }
+}
+
+kernel void argmax_f32_stage2(constant GemmParams& p [[buffer(0)]],
+                              device const float* part_val [[buffer(1)]],
+                              device const int32_t* part_idx [[buffer(2)]],
+                              device int32_t* out_ids [[buffer(3)]],
+                              uint m [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    if (m >= p.M) return;
+    float bv = part_val[uint64_t(m) * 256ull + tid];
+    int32_t bi = part_idx[uint64_t(m) * 256ull + tid];
+    #pragma clang loop unroll(full)
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_xor(bv, off);
+        int32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    threadgroup float sm_v[8];
+    threadgroup int32_t sm_i[8];
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    if (lane == 0u) { sm_v[warp] = bv; sm_i[warp] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float mv = sm_v[0];
+        int32_t mi = sm_i[0];
+        for (uint w = 1u; w < 8u; ++w) {
+            if (sm_v[w] > mv || (sm_v[w] == mv && sm_i[w] < mi)) {
+                mv = sm_v[w]; mi = sm_i[w];
+            }
+        }
+        out_ids[m] = mi;
     }
 }

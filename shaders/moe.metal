@@ -112,6 +112,7 @@ kernel void moe_experts_w1_act(constant MoeExpertParams& p [[buffer(0)]],
                                uint tid [[thread_index_in_threadgroup]]) {
     constexpr uint kMaxSmemLatent = 1024u;
     threadgroup half sm_lat[kMaxSmemLatent];
+    threadgroup float2 sm_lut2[64];
 
     uint K = p.latent_dim;
     uint N = p.inter_dim;
@@ -121,6 +122,11 @@ kernel void moe_experts_w1_act(constant MoeExpertParams& p [[buffer(0)]],
     uint slot = tok_slot % top_k;
     if (t >= p.T) return;
 
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2[tid] = float2(float(p.w1_lut[c0]), float(p.w1_lut[c1]));
+    }
     bool use_smem = (K <= kMaxSmemLatent);
     if (use_smem) {
         uint K4 = K >> 2u;
@@ -187,10 +193,6 @@ kernel void moe_experts_w1_act(constant MoeExpertParams& p [[buffer(0)]],
             acc = fma(d, sc, acc);
         }
     } else {
-        float lut_f[8];
-        #pragma clang loop unroll(full)
-        for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w1_lut[i]);
-
         for (uint kt = 0u; kt < Ktiles; ++kt) {
             uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
             device const uint8_t* tile = w1_blob + data_off + tile_idx * 384ull;
@@ -204,26 +206,24 @@ kernel void moe_experts_w1_act(constant MoeExpertParams& p [[buffer(0)]],
                 for (uint q = 0u; q < 4u; ++q) {
                     half4 a = ap[q];
                     uint kk = q * 4u;
-                    d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                    d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                    d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                    d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
                 }
                 #pragma clang loop unroll(full)
                 for (uint q = 0u; q < 4u; ++q) {
                     half4 a = ap[4u + q];
                     uint kk = q * 4u;
                     uint hk = 16u + kk;
-                    d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                    d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                    d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                    d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                    float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
                 }
             } else {
                 for (uint kk = 0u; kk < 32u && k0 + kk < K; ++kk) {
                     uint lo2 = (kk < 16u) ? ((lo.x >> (kk * 2u)) & 3u) : ((lo.y >> ((kk - 16u) * 2u)) & 3u);
                     uint code = (((hi >> kk) & 1u) << 2u) | lo2;
-                    d = fma(lut_f[code], float(latent[uint64_t(t)*K + k0 + kk]), d);
+                    d = fma(float(p.w1_lut[code]), float(latent[uint64_t(t)*K + k0 + kk]), d);
                 }
             }
             float sc = p.w1_lut_scale *
@@ -252,6 +252,7 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
     constexpr uint kMaxInter = 4096u;
     threadgroup half sm_inter[kMaxInter]; // 8 KB (half of previous 16 KB -> 2x occupancy!)
     threadgroup float sm_part[8 * 32];
+    threadgroup float2 sm_lut2[64];
 
     uint K = p.inter_dim;
     uint N = p.latent_dim;
@@ -276,6 +277,11 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
         return;
     }
 
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2[tid] = float2(float(p.w2_lut[c0]), float(p.w2_lut[c1]));
+    }
     bool use_smem = (K <= kMaxInter);
     uint64_t ibase = uint64_t(tok_slot) * K;
     if (use_smem) {
@@ -330,10 +336,6 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
                 slot_acc = fma(d, sc, slot_acc);
             }
         } else {
-            float lut_f[8];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w2_lut[i]);
-
             for (uint kt = warp; kt < Ktiles; kt += 8u) {
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
                 device const uint8_t* tile = w2_blob + data_off + tile_idx * 384ull;
@@ -347,26 +349,24 @@ kernel void moe_experts_w2_slot(constant MoeExpertParams& p [[buffer(0)]],
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[q];
                         uint kk = q * 4u;
-                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                     #pragma clang loop unroll(full)
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[4u + q];
                         uint kk = q * 4u;
                         uint hk = 16u + kk;
-                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                 } else {
                     for (uint kk = 0u; kk < 32u && k0 + kk < K; ++kk) {
                         uint lo2 = (kk < 16u) ? ((lo.x >> (kk * 2u)) & 3u) : ((lo.y >> ((kk - 16u) * 2u)) & 3u);
                         uint code = (((hi >> kk) & 1u) << 2u) | lo2;
-                        d = fma(lut_f[code], float(inter[ibase + k0 + kk]), d);
+                        d = fma(float(p.w2_lut[code]), float(inter[ibase + k0 + kk]), d);
                     }
                 }
                 float sc = p.w2_lut_scale *
@@ -635,7 +635,7 @@ kernel void moe_group_sort(constant MoeExpertParams& p [[buffer(0)]],
             acc += v;
         }
         uint gx_w1 = (p.T <= 8u) ? ((p.inter_dim + 63u) / 64u) : ((p.inter_dim + 127u) / 128u);
-        uint gx_w2 = (p.T <= 8u) ? ((p.latent_dim + 63u) / 64u) : ((p.latent_dim + 127u) / 128u);
+        uint gx_w2 = (p.T <= 8u) ? ((p.latent_dim + 31u) / 32u) : ((p.latent_dim + 127u) / 128u);
         indirect_w1[0] = gx_w1;
         indirect_w1[1] = acc;
         indirect_w1[2] = 1u;
@@ -743,6 +743,7 @@ static inline void moe_decode_tile_128x32(device const uint8_t* blob,
 
 // ---------------------------------------------------------------------------
 // PURE SIMT Grouped W1 + clamped_relu2 (T <= 8 MTP Verify, indirect dispatch)
+// 2 warps split K per 32-row n_tile -> 64 output rows/TG, ZERO K-loop barriers!
 // Grid: (ceil(inter_dim/64), num_tiles, 1), threads = 128
 // ---------------------------------------------------------------------------
 kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
@@ -761,7 +762,13 @@ kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
 
     threadgroup uint sm_tok[8];
     threadgroup float sm_red[2 * 2 * 32];
+    threadgroup float2 sm_lut2[64];
     if (tid < m_tot) sm_tok[tid] = sorted_tok_idx[start + tid];
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2[tid] = float2(float(p.w1_lut[c0]), float(p.w1_lut[c1]));
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint K = p.latent_dim;
@@ -815,10 +822,39 @@ kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
                     acc[mi] = fma(d, sc, acc[mi]);
                 }
             }
+        } else if (m_tot == 1u) {
+            device const half* a_row0 = latent_f16 + uint64_t(sm_tok[0]) * K;
+            float acc0 = 0.0f;
+            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                device const uint8_t* tile = w1_blob + data_off + tile_idx * 384ull;
+                uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+                uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+                float sc = p.w1_lut_scale *
+                           mchk_weight_scale(w1_blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
+                device const half4* ap = reinterpret_cast<device const half4*>(a_row0 + kt * 32u);
+                float d = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[q];
+                    uint kk = q * 4u;
+                    float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
+                }
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[4u + q];
+                    uint kk = q * 4u;
+                    uint hk = 16u + kk;
+                    float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
+                }
+                acc0 = fma(d, sc, acc0);
+            }
+            acc[0] = acc0;
         } else {
-            float lut_f[8];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w1_lut[i]);
             for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
                 device const uint8_t* tile = w1_blob + data_off + tile_idx * 384ull;
@@ -834,20 +870,18 @@ kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[q];
                         uint kk = q * 4u;
-                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                     #pragma clang loop unroll(full)
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[4u + q];
                         uint kk = q * 4u;
                         uint hk = 16u + kk;
-                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                     acc[mi] = fma(d, sc, acc[mi]);
                 }
@@ -868,7 +902,8 @@ kernel void moe_grouped_w1_simt(constant MoeExpertParams& p [[buffer(0)]],
 
 // ---------------------------------------------------------------------------
 // PURE SIMT Grouped W2 + weighted scatter (T <= 8 MTP Verify, indirect dispatch)
-// Grid: (ceil(latent_dim/64), num_tiles, 1), threads = 128
+// 8 warps (256 thr) split K=4096 per 32-row n_tile -> 24 TGs/expert, max BW!
+// Grid: (ceil(latent_dim/32), num_tiles, 1), threads = 256
 // ---------------------------------------------------------------------------
 kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
                                 device const half* inter_grouped_f16 [[buffer(1)]],
@@ -887,10 +922,16 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
 
     threadgroup uint sm_slot[8];
     threadgroup float sm_wt[8];
-    threadgroup float sm_red[2 * 2 * 32];
+    threadgroup float sm_part[8 * 32];
+    threadgroup float2 sm_lut2[64];
     if (tid < m_tot) {
         sm_slot[tid] = sorted_slot_idx[start + tid];
         sm_wt[tid] = sorted_weights[start + tid];
+    }
+    if (tid < 64u) {
+        uint c0 = ((tid >> 4u) & 1u) << 2u | (tid & 3u);
+        uint c1 = ((tid >> 5u) & 1u) << 2u | ((tid >> 2u) & 3u);
+        sm_lut2[tid] = float2(float(p.w2_lut[c0]), float(p.w2_lut[c1]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -901,9 +942,7 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
 
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
-    uint half_tg = warp >> 1u;
-    uint k_sub = warp & 1u;
-    uint n_tile = tgid.x * 2u + half_tg;
+    uint n_tile = tgid.x;
     uint n = n_tile * 32u + lane;
     bool valid_n = (n < N);
 
@@ -918,7 +957,7 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
 
     if (valid_n) {
         if (dtype == MCHK_MXFP4) {
-            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+            for (uint kt = warp; kt < Ktiles; kt += 8u) {
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
                 uint4 wv = *reinterpret_cast<device const uint4*>(
                     w2_blob + data_off + tile_idx * 512ull + uint64_t(lane) * 16ull);
@@ -946,11 +985,40 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
                     acc[mi] = fma(d, sc, acc[mi]);
                 }
             }
+        } else if (m_tot == 1u) {
+            device const half* a_row0 = inter_grouped_f16 + uint64_t(start) * K;
+            float acc0 = 0.0f;
+            for (uint kt = warp; kt < Ktiles; kt += 8u) {
+                uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
+                device const uint8_t* tile = w2_blob + data_off + tile_idx * 384ull;
+                uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
+                uint hi = *reinterpret_cast<device const uint*>(tile + 256ull + uint64_t(lane) * 4ull);
+                float sc = p.w2_lut_scale *
+                           mchk_weight_scale(w2_blob[scale_off + tile_idx * 32ull + uint64_t(lane)], scale_flags);
+                device const half4* ap = reinterpret_cast<device const half4*>(a_row0 + kt * 32u);
+                float d = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[q];
+                    uint kk = q * 4u;
+                    float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
+                }
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    half4 a = ap[4u + q];
+                    uint kk = q * 4u;
+                    uint hk = 16u + kk;
+                    float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                    float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                    d += dot(float4(w01, w23), float4(a));
+                }
+                acc0 = fma(d, sc, acc0);
+            }
+            acc[0] = acc0;
         } else {
-            float lut_f[8];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; ++i) lut_f[i] = float(p.w2_lut[i]);
-            for (uint kt = k_sub; kt < Ktiles; kt += 2u) {
+            for (uint kt = warp; kt < Ktiles; kt += 8u) {
                 uint64_t tile_idx = mchk_tile_index(n_tile, kt, Ktiles);
                 device const uint8_t* tile = w2_blob + data_off + tile_idx * 384ull;
                 uint2 lo = *reinterpret_cast<device const uint2*>(tile + uint64_t(lane) * 8ull);
@@ -966,20 +1034,18 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[q];
                         uint kk = q * 4u;
-                        d = fma(lut_f[(((hi >> (kk+0u)) & 1u) << 2u) | ((lo.x >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (kk+1u)) & 1u) << 2u) | ((lo.x >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (kk+2u)) & 1u) << 2u) | ((lo.x >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (kk+3u)) & 1u) << 2u) | ((lo.x >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> kk) & 3u) << 4u) | ((lo.x >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (kk + 2u)) & 3u) << 4u) | ((lo.x >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                     #pragma clang loop unroll(full)
                     for (uint q = 0u; q < 4u; ++q) {
                         half4 a = ap[4u + q];
                         uint kk = q * 4u;
                         uint hk = 16u + kk;
-                        d = fma(lut_f[(((hi >> (hk+0u)) & 1u) << 2u) | ((lo.y >> ((kk+0u)*2u)) & 3u)], float(a.x), d);
-                        d = fma(lut_f[(((hi >> (hk+1u)) & 1u) << 2u) | ((lo.y >> ((kk+1u)*2u)) & 3u)], float(a.y), d);
-                        d = fma(lut_f[(((hi >> (hk+2u)) & 1u) << 2u) | ((lo.y >> ((kk+2u)*2u)) & 3u)], float(a.z), d);
-                        d = fma(lut_f[(((hi >> (hk+3u)) & 1u) << 2u) | ((lo.y >> ((kk+3u)*2u)) & 3u)], float(a.w), d);
+                        float2 w01 = sm_lut2[(((hi >> hk) & 3u) << 4u) | ((lo.y >> (kk * 2u)) & 0xFu)];
+                        float2 w23 = sm_lut2[(((hi >> (hk + 2u)) & 3u) << 4u) | ((lo.y >> ((kk + 2u) * 2u)) & 0xFu)];
+                        d += dot(float4(w01, w23), float4(a));
                     }
                     acc[mi] = fma(d, sc, acc[mi]);
                 }
@@ -987,11 +1053,11 @@ kernel void moe_grouped_w2_simt(constant MoeExpertParams& p [[buffer(0)]],
         }
     }
     for (uint mi = 0u; mi < m_tot; ++mi) {
-        sm_red[(half_tg * 2u + k_sub) * 32u + lane] = acc[mi];
+        sm_part[warp * 32u + lane] = acc[mi];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k_sub == 0u && valid_n) {
-            float tot = sm_red[(half_tg * 2u + 0u) * 32u + lane]
-                      + sm_red[(half_tg * 2u + 1u) * 32u + lane];
+        if (warp == 0u && valid_n) {
+            float tot = sm_part[0*32+lane] + sm_part[1*32+lane] + sm_part[2*32+lane] + sm_part[3*32+lane]
+                      + sm_part[4*32+lane] + sm_part[5*32+lane] + sm_part[6*32+lane] + sm_part[7*32+lane];
             slot_out[uint64_t(sm_slot[mi]) * N + n] = tot * sm_wt[mi];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
